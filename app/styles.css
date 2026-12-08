@@ -27,7 +27,7 @@ button.primary:hover:not(:disabled) { background: #005846; }
 button[aria-pressed=true], button[aria-current=page] { background: var(--accent-light); border-color: var(--accent); color: #004838; }
 button.danger { color: var(--danger); }
 :focus-visible { outline: 3px solid #996000; outline-offset: 3px; }
-header { background: var(--navy); color: white; }
+header { background: #047857; color: white; }
 .header-inner { max-width: 66rem; display: flex; padding: .75rem 1rem; margin: auto; gap: .75rem; justify-content: space-between; align-items: center; }
 .brand { display: flex; align-items: center; gap: .75rem; }
 .brand img { border-radius: 10px; object-fit: contain; background: white; flex: 0 0 auto; }
