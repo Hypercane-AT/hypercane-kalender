@@ -27,9 +27,7 @@ async function api(action, data, query, retry = true) {
 
 function Brand({ settings }) {
   return <div className="brand">
-    {settings.logo_url && !settings.logo_url.endsWith('.svg')
-      ? <img src="/api/logo" alt="" width="44" height="44" />
-      : <img src="/icon-192.png" alt="" width="44" height="44" />}
+    <img src="/header-logo.png" alt="DC Hypercane Logo" width="44" height="44" />
     <div><strong>{settings.club_name}</strong>{settings.subtitle && <span>{settings.subtitle}</span>}</div>
   </div>;
 }
