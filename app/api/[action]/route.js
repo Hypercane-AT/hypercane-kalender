@@ -1,0 +1,373 @@
+import { NextResponse } from 'next/server';
+import { randomBytes } from 'node:crypto';
+import { adminClient, userClient, clientKey, cookieFlags, cookieNames, expire,
+  hmac, matchesCode, open, required, saveSession, seal, sessionId } from '../../../lib/server.mjs';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const privateHeaders = { 'Cache-Control': 'private, no-store' };
+const response = (data, status = 200) => NextResponse.json(data, { status, headers: privateHeaders });
+const neutral = () => response({ ok: true });
+const refused = () => response({ error: 'Der Vereinszugang ist abgelaufen. Bitte melde dich erneut an.' }, 401);
+const badCode = () => response({ error: 'Der Code ist ungültig oder abgelaufen. Fordere bei Bedarf einen neuen Code an.' }, 400);
+const badInput = () => response({ error: 'Bitte kontrolliere die eingegebenen Daten.' }, 400);
+const fail = () => response({ error: 'Die Anfrage konnte gerade nicht verarbeitet werden. Bitte versuche es erneut.' }, 503);
+const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
+const day = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+const time = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+const text = (value, limit, mandatory = false) => typeof value === 'string' && value.length <= limit &&
+  (!mandatory || value.trim().length > 0) && !value.includes('\0');
+
+function checked(result) {
+  if (result.error) throw result.error;
+  return result.data;
+}
+
+async function profile(client) {
+  return checked(await client.rpc('club_access_state')).at(0);
+}
+
+async function settings() {
+  const result = await userClient().from('club_settings').select('club_name,subtitle,privacy_notice,logo_url').single();
+  return checked(result);
+}
+
+async function requestCode(request, body) {
+  if (!text(body.email, 254, true) || !text(body.phone, 64, true)) return badInput();
+  const client = adminClient();
+  const match = checked(await client.rpc('check_login_pair', {
+    input_email: body.email, input_phone: body.phone, ip_key: clientKey(request),
+  })).at(0);
+  if (!match) return challengeResponse();
+  const link = checked(await client.auth.admin.generateLink({ type: 'magiclink', email: match.email }));
+  if (link.user?.id !== match.auth_user_id) return challengeResponse();
+  const { email_otp: code, hashed_token: token } = link.properties;
+  if (!/^\d{6,10}$/.test(code) || !token) throw new Error('Invalid Supabase OTP response');
+  const sent = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + required('RESEND_API_KEY'), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      from: required('MAIL_FROM'), to: [match.email], subject: 'Dein Hypercane Anmeldecode',
+      text: 'Dein Anmeldecode für den Hypercane Kalender lautet: ' + code +
+        '\n\nGib den Code innerhalb von 10 Minuten in der App ein. Falls du keinen Code angefordert hast, kannst du diese Nachricht ignorieren.',
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!sent.ok) throw new Error('Email delivery failed');
+  return challengeResponse({
+    code, token, user: match.auth_user_id, revision: match.access_revision,
+    expires: Date.now() + 600000, nonce: randomBytes(24).toString('hex'),
+  });
+}
+
+function challengeResponse(payload = {}) {
+  const size = Buffer.byteLength(JSON.stringify({ ...payload, padding: '' }));
+  const boxed = { ...payload, padding: 'x'.repeat(Math.max(0, 900 - size)) };
+  const result = neutral();
+  result.cookies.set(cookieNames.challenge, seal(boxed), { ...cookieFlags, maxAge: 600 });
+  return result;
+}
+
+async function verifyCode(request, body) {
+  const raw = request.cookies.get(cookieNames.challenge)?.value;
+  const challenge = open(raw);
+  if (!challenge || !text(body.code, 10, true)) return badCode();
+  const client = adminClient();
+  const allowed = checked(await client.rpc('allow_login_verification', {
+    ip_key: clientKey(request), challenge_key: hmac('verify', raw),
+  }));
+  if (!allowed || Date.now() >= challenge.expires || !matchesCode(body.code, challenge.code)) return badCode();
+  const verified = await userClient().auth.verifyOtp({ type: 'magiclink', token_hash: challenge.token });
+  const session = verified.data?.session;
+  if (verified.error || !session || session.user.id !== challenge.user) return badCode();
+  const approved = checked(await client.rpc('approve_club_session', {
+    target_user: session.user.id, target_session: sessionId(session.access_token), expected_revision: challenge.revision,
+  }));
+  if (!approved) return expire(badCode(), cookieNames.challenge);
+  return expire(saveSession(neutral(), session), cookieNames.challenge);
+}
+
+async function refresh(request) {
+  const refresh_token = request.cookies.get(cookieNames.refresh)?.value;
+  if (!refresh_token) return refused();
+  const { data, error } = await userClient().auth.refreshSession({ refresh_token });
+  if (error || !data.session) return refused();
+  if (!await profile(userClient(data.session.access_token))) return refused();
+  return saveSession(neutral(), data.session);
+}
+
+async function readEvents(client, start, end) {
+  const low = Date.parse(start);
+  const high = Date.parse(end);
+  if (!day(start) || !day(end) || high <= low || high - low > 367 * 86400000) return badInput();
+  const events = [];
+  for (let offset = 0; ; offset += 400) {
+    const page = checked(await client.from('events').select('*').gte('event_date', start).lt('event_date', end)
+      .order('event_date').order('start_time').order('id').range(offset, offset + 399));
+    events.push(...page);
+    if (page.length < 400) break;
+  }
+  return response(events);
+}
+
+async function eventDetail(client, auth, id) {
+  const users = await client.from('member_public_profiles').select('id,name').limit(1000);
+  const results = await Promise.all([
+    client.from('events').select('*').eq('id', id).maybeSingle(),
+    client.from('event_comments').select('*').eq('event_id', id).order('created_at'),
+    client.from('event_rsvps').select('member_id,response').eq('event_id', id),
+  ]);
+  const [event, comments, attendees] = results.map(checked);
+  if (!event) return response({ error: 'Dieser Termin ist nicht mehr verfügbar.' }, 404);
+  const names = Object.fromEntries(checked(users).map(user => [user.id, user.name]));
+  const content = await dayContent(client, auth, 'event_id', id);
+  return response({ event, comments, attendees, names, ...content });
+}
+
+async function dayContent(client, auth, key, value) {
+  const [polls, files] = (await Promise.all([
+    client.from('polls').select('*,poll_options(id,label,position)').eq(key, value).order('created_at'),
+    client.from('event_attachments').select('id,title,extension').eq(key, value).order('created_at'),
+  ])).map(checked);
+  const votes = polls.length ? checked(await client.from('poll_votes').select('poll_id,option_id')
+    .eq('member_id', auth.member_id).in('poll_id', polls.map(poll => poll.id))) : [];
+  const listed = await Promise.all(polls.map(async poll => ({
+    ...poll, totals: checked(await client.rpc('poll_results', { requested_poll: poll.id })),
+    selected: votes.filter(vote => vote.poll_id === poll.id).map(vote => vote.option_id),
+  })));
+  return { polls: listed, files };
+}
+
+async function asset(client, action, id) {
+  let bucket;
+  let path;
+  let extension;
+  if (action === 'logo') {
+    const club = await settings();
+    path = club.logo_url;
+    if (!path || !/^logo\.(?:png|jpeg|webp)$/.test(path)) return new Response(null, { status: 404 });
+    bucket = 'club-assets';
+    extension = path.split('.').at(-1);
+  } else {
+    const file = checked(await client.from('event_attachments').select('object_path,extension').eq('id', id).maybeSingle());
+    if (!file) return new Response(null, { status: 404, headers: privateHeaders });
+    bucket = 'event-attachments';
+    path = file.object_path;
+    extension = file.extension;
+  }
+  const { data, error } = await adminClient().storage.from(bucket).download(path, {}, { cache: 'no-store' });
+  if (error || !data) return new Response(null, { status: 404, headers: privateHeaders });
+  return new Response(data.stream(), { headers: {
+    ...privateHeaders, 'Content-Type': extension === 'pdf' ? 'application/pdf' : 'image/' + extension,
+    'X-Content-Type-Options': 'nosniff',
+    ...(extension === 'pdf' ? { 'Content-Disposition': 'attachment; filename="Vereinsplakat.pdf"' } : {}),
+  } });
+}
+
+export async function GET(request, { params }) {
+  try {
+    const { action } = await params;
+    if (action === 'settings') return response(await settings());
+    if (action === 'logo') return await asset(null, action);
+    const token = request.cookies.get(cookieNames.access)?.value;
+    if (!token) return refused();
+    const client = userClient(token);
+    const auth = await profile(client);
+    if (!auth) return refused();
+    if (action === 'account') return response(auth);
+    if (!auth.privacy_accepted_at) return response({ error: 'Bitte bestätige zuerst den Datenschutzhinweis.' }, 403);
+    const query = request.nextUrl.searchParams;
+    if (action === 'members' && auth.role === 'super_admin') {
+      return response(checked(await client.from('members').select('id,name,email,phone,role,status').order('name')));
+    }
+    if (action === 'categories') return response(checked(await client.from('categories').select('*').order('name')));
+    if (action === 'events') return await readEvents(client, query.get('start'), query.get('end'));
+    if (action === 'detail' && uuid(query.get('id'))) return await eventDetail(client, auth, query.get('id'));
+    if (action === 'day' && day(query.get('date'))) return response(await dayContent(client, auth, 'calendar_date', query.get('date')));
+    if (action === 'attachment' && uuid(query.get('id'))) return await asset(client, action, query.get('id'));
+    return response({ error: 'Unbekannte Anfrage' }, 404);
+  } catch (error) {
+    if (error?.code === 'PGRST301' || error?.code === 'PGRST303') return refused();
+    return fail();
+  }
+}
+
+async function memberSave(client, body) {
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const phone = typeof body.phone === 'string' ? body.phone.trim().replace(/[\s/().-]/g, '') : '';
+  if (!text(body.name, 120, true) || !text(email, 254, true) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      !/^06(?:5[0-3579]|6[013-9]|[7-9][0-9])\d{7,9}$/.test(phone) ||
+      !['super_admin', 'co_admin', 'member'].includes(body.role) || !['active', 'inactive'].includes(body.status)) return badInput();
+  const values = { name: body.name.trim(), email, phone, role: body.role, status: body.status };
+  if (!body.id) {
+    if (body.role === 'super_admin') return badInput();
+    const admin = adminClient();
+    const profile = checked(await admin.auth.admin.createUser({ email, email_confirm: true })).user;
+    const insert = await client.from('members').insert({ ...values, auth_user_id: profile.id });
+    if (insert.error) {
+      await admin.auth.admin.deleteUser(profile.id);
+      throw insert.error;
+    }
+  } else {
+    if (!uuid(body.id)) return badInput();
+    const previous = checked(await client.from('members').select('auth_user_id,email,phone,role')
+      .eq('id', body.id).single());
+    if (previous.role === 'super_admin' && (values.phone !== previous.phone || values.email !== previous.email ||
+      values.status !== 'active')) return response({ error: 'Ändere die eigenen Kontaktdaten im Supabase-Projekt.' }, 400);
+    if (body.role === 'super_admin' && previous.role !== 'super_admin') return badInput();
+    const admin = adminClient();
+    const authUser = checked(await admin.auth.admin.getUserById(previous.auth_user_id)).user;
+    const emailNeedsSync = authUser.email?.toLowerCase() !== email;
+    if (emailNeedsSync) values.status = 'inactive';
+    checked(await client.from('members').update(values).eq('id', body.id));
+    if (emailNeedsSync) {
+      const result = await admin.auth.admin.updateUserById(previous.auth_user_id, { email, email_confirm: true });
+      if (result.error) return response({ error: 'Das Profil ist gesperrt. Die E-Mail im Anmeldekonto konnte nicht geändert werden. Prüfe, ob sie bereits verwendet wird.' }, 409);
+    }
+  }
+  return neutral();
+}
+
+async function mutate(client, auth, action, body) {
+  if (['member-save', 'category-save', 'category-delete', 'settings-save'].includes(action) && auth.role !== 'super_admin') {
+    return response({ error: 'Nur der Hauptadmin darf diese Daten verwalten.' }, 403);
+  }
+  if (action === 'member-save') return await memberSave(client, body);
+  if (action === 'category-save') {
+    if ((body.id && !uuid(body.id)) || !text(body.name, 80, true) || !/^#[0-9a-f]{6}$/i.test(body.color)) return badInput();
+    const values = { name: body.name.trim(), color: body.color };
+    checked(await (body.id ? client.from('categories').update(values).eq('id', body.id) : client.from('categories').insert(values)));
+    return neutral();
+  }
+  if (action === 'category-delete' && uuid(body.id)) {
+    const result = await client.from('categories').delete().eq('id', body.id);
+    if (result.error?.code === '23503') return response({ error: 'Diese Kategorie ist noch einem Termin zugeordnet.' }, 409);
+    checked(result);
+    return neutral();
+  }
+  if (action === 'settings-save') {
+    if (!text(body.club_name, 120, true) || !text(body.subtitle, 200) || !text(body.privacy_notice, 20000, true)) return badInput();
+    checked(await client.from('club_settings').update({
+      club_name: body.club_name.trim(), subtitle: body.subtitle.trim() || null, privacy_notice: body.privacy_notice.trim(),
+    }).eq('singleton', true));
+    return neutral();
+  }
+  if (action === 'event-save') {
+    if ((body.id && !uuid(body.id)) || !text(body.title, 160, true) || !uuid(body.category_id) ||
+      !day(body.event_date) || !time(body.start_time) || !time(body.end_time) ||
+      !text(body.location, 240) || !text(body.description, 10000)) return badInput();
+    const values = {
+      title: body.title.trim(), category_id: body.category_id, event_date: body.event_date,
+      start_time: body.start_time, end_time: body.end_time, location: body.location.trim(), description: body.description,
+    };
+    const operation = body.id ? client.from('events').update(values).eq('id', body.id) : client.from('events').insert(values);
+    const record = checked(await operation.select('id').maybeSingle());
+    return record ? response(record) : response({ error: 'Du darfst diesen Termin nicht ändern.' }, 403);
+  }
+  if (action === 'event-delete' && uuid(body.id)) {
+    const record = checked(await client.from('events').delete().eq('id', body.id).select('id').maybeSingle());
+    return record ? neutral() : response({ error: 'Termin konnte nicht gelöscht werden.' }, 403);
+  }
+  if (action === 'rsvp' && uuid(body.id) && ['going', 'maybe', 'declined'].includes(body.value)) {
+    const existing = await client.from('event_rsvps').insert({ event_id: body.id, member_id: auth.member_id, response: body.value });
+    if (existing.error?.code === '23505') {
+      checked(await client.from('event_rsvps').update({ response: body.value })
+        .eq('event_id', body.id).eq('member_id', auth.member_id));
+    } else {
+      checked(existing);
+    }
+    return neutral();
+  }
+  if (action === 'comment-save' && text(body.text, 4000, true) && uuid(body.event)) {
+    if (body.id && !uuid(body.id)) return badInput();
+    const operation = body.id ? client.from('event_comments').update({ body: body.text.trim() }).eq('id', body.id)
+      : client.from('event_comments').insert({ event_id: body.event, body: body.text.trim() });
+    const row = checked(await operation.select('id').maybeSingle());
+    return row ? neutral() : response({ error: 'Kommentar konnte nicht gespeichert werden.' }, 403);
+  }
+  if (action === 'comment-delete' && uuid(body.id)) {
+    const row = checked(await client.from('event_comments').delete().eq('id', body.id).select('id').maybeSingle());
+    return row ? neutral() : response({ error: 'Kommentar konnte nicht gelöscht werden.' }, 403);
+  }
+  if (action === 'vote' && uuid(body.id) && Array.isArray(body.options) && body.options.length <= 6 && body.options.every(uuid)) {
+    checked(await client.rpc('cast_votes', { poll_id: body.id, option_ids: body.options }));
+    return neutral();
+  }
+  if (action === 'poll-save') {
+    if ((body.id && !uuid(body.id)) || (body.event ? !uuid(body.event) : !day(body.date)) ||
+      !text(body.question, 500, true) || typeof body.multiple !== 'boolean' ||
+      !text(body.closes, 50, true) || !Number.isFinite(Date.parse(body.closes)) ||
+      !Array.isArray(body.options) || body.options.length < 2 || body.options.length > 6 ||
+      !body.options.every(option => text(option, 240, true))) return badInput();
+    checked(await client.rpc('save_poll', {
+      poll_id: body.id || null, event_id: body.event || null, calendar_date: body.event ? null : body.date,
+      question: body.question.trim(), multiple_choice: body.multiple, closes_at: body.closes, options: body.options,
+    }));
+    return neutral();
+  }
+  if (action === 'poll-close' && uuid(body.id)) {
+    checked(await client.rpc('close_poll', { poll_id: body.id }));
+    return neutral();
+  }
+  if (action === 'poll-delete' && uuid(body.id)) {
+    const row = checked(await client.from('polls').delete().eq('id', body.id).select('id').maybeSingle());
+    return row ? neutral() : response({ error: 'Umfrage konnte nicht gelöscht werden.' }, 403);
+  }
+  return badInput();
+}
+
+export async function POST(request, { params }) {
+  if (request.headers.get('origin') !== request.nextUrl.origin ||
+      !request.headers.get('content-type')?.startsWith('application/json')) return response({ error: 'Anfrage abgelehnt' }, 403);
+  try {
+    const content = await request.text();
+    if (content.length > 20000) return badInput();
+    const body = JSON.parse(content);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return badInput();
+    const { action } = await params;
+    if (action === 'login') {
+      // Supabase and the mail API are capped by timeout. Keep public responses uniform.
+      const fixedDelay = new Promise(resolve => setTimeout(resolve, 1200));
+      let result;
+      try { result = await requestCode(request, body); } catch { result = challengeResponse(); }
+      await fixedDelay;
+      return result;
+    }
+    if (action === 'verify') return await verifyCode(request, body);
+    if (action === 'refresh') return await refresh(request);
+    const token = request.cookies.get(cookieNames.access)?.value;
+    if (action === 'logout') {
+      const refreshToken = request.cookies.get(cookieNames.refresh)?.value;
+      let logoutToken = token;
+      if (!logoutToken && refreshToken) {
+        const { data } = await userClient().auth.refreshSession({ refresh_token: refreshToken });
+        logoutToken = data.session?.access_token;
+      }
+      if (logoutToken) await userClient().auth.admin.signOut(logoutToken, 'local');
+      return Object.values(cookieNames).reduce((result, name) => expire(result, name), neutral());
+    }
+    if (!token) return refused();
+    const client = userClient(token);
+    const auth = await profile(client);
+    if (!auth) return refused();
+    if (action === 'privacy') {
+      checked(await client.rpc('accept_privacy'));
+      return neutral();
+    }
+    if (!auth.privacy_accepted_at) return response({ error: 'Bitte bestätige zuerst den Datenschutzhinweis.' }, 403);
+    return await mutate(client, auth, action, body);
+  } catch (error) {
+    if (error instanceof SyntaxError) return badInput();
+    if (error?.code === 'PGRST301' || error?.code === 'PGRST303') return refused();
+    if (error?.code === '42501') return response({ error: 'Für diese Aktion fehlen dir die Rechte.' }, 403);
+    const message = error?.message || '';
+    if (error?.code === 'P0001' && /^(Maximal 2 Nebenadmins erlaubt|Abstimmung beendet|Zu viele Änderungen|Der Ablaufzeitpunkt|Antworten und Auswahlmodus|Adminrechte|Ungültige Auswahl|Nur eine Antwort|Bitte 2 bis 6|Datenschutzhinweis)/.test(message)) {
+      return response({ error: message }, 400);
+    }
+    if (error?.code === '23514') return response({ error: 'Bitte prüfe Datum, Uhrzeit und die eingegebenen Werte.' }, 400);
+    if (error?.code === '23505') return response({ error: 'Eine dieser Angaben ist bereits vorhanden.' }, 400);
+    return fail();
+  }
+}

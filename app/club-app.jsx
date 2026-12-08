@@ -1,0 +1,476 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import { Administration } from './admin';
+import { calendarFile, today, shiftDay, shiftMonth, period, holidays, displayDay, displayMonth,
+  numericDay, displayInstant, viennaInstant, localDateTime } from '../lib/calendar.mjs';
+
+let refreshing;
+const modes = ['Tag', 'Woche', 'Monat', 'Jahr'];
+const rsvp = { going: 'Ich komme', maybe: 'Vielleicht', declined: 'Komme nicht' };
+const initialSettings = { club_name: 'Hypercane Kalender' };
+
+async function api(action, data, query, retry = true) {
+  const request = await fetch('/api/' + action + (query ? '?' + new URLSearchParams(query) : ''), {
+    ...(data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {}),
+    cache: 'no-store',
+  });
+  if (request.status === 401 && retry) {
+    refreshing ||= api('refresh', {}, null, false).finally(() => { refreshing = null; });
+    await refreshing;
+    return api(action, data, query, false);
+  }
+  const result = await request.json();
+  if (!request.ok) throw Object.assign(new Error(result.error), { status: request.status });
+  return result;
+}
+
+function Brand({ settings }) {
+  return <div className="brand">
+    {settings.logo_url && !settings.logo_url.endsWith('.svg')
+      ? <img src="/api/logo" alt="" width="44" height="44" />
+      : <img src="/icon-192.png" alt="" width="44" height="44" />}
+    <div><strong>{settings.club_name}</strong>{settings.subtitle && <span>{settings.subtitle}</span>}</div>
+  </div>;
+}
+
+function Install() {
+  const [prompt, setPrompt] = useState(null);
+  const [installed, setInstalled] = useState(false);
+  useEffect(() => {
+    const listener = event => { event.preventDefault(); setPrompt(event); };
+    const done = () => { setPrompt(null); setInstalled(true); };
+    setInstalled(matchMedia('(display-mode: standalone)').matches || navigator.standalone === true);
+    window.addEventListener('beforeinstallprompt', listener);
+    window.addEventListener('appinstalled', done);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', listener);
+      window.removeEventListener('appinstalled', done);
+    };
+  }, []);
+  if (installed) return null;
+  return <details className="install"><summary>App auf Handy installieren</summary>
+    {prompt && <button className="primary" onClick={async () => {
+      await prompt.prompt();
+      setPrompt(null);
+    }}>Jetzt installieren</button>}
+    <ol><li><strong>iPhone:</strong> In Safari öffnen. Auf <strong>Teilen</strong> tippen und <strong>Zum Home-Bildschirm</strong> wählen. Mit <strong>Hinzufügen</strong> bestätigen.</li>
+      <li><strong>Android:</strong> In Chrome öffnen. Im Menü <strong>App installieren</strong> oder <strong>Zum Startbildschirm hinzufügen</strong> wählen.</li></ol>
+  </details>;
+}
+
+function PrivacyText({ settings }) {
+  return <article className="privacy-text">{settings.privacy_notice || 'Der Verein hat den Datenschutzhinweis noch nicht hinterlegt.'}</article>;
+}
+
+function Login({ settings, onLogin }) {
+  const [stage, setStage] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function submit(event) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    setBusy(true);
+    setError('');
+    try {
+      if (!stage) {
+        await api('login', { email: values.get('email'), phone: values.get('phone') }, null, false);
+        setStage(true);
+      } else {
+        await api('verify', { code: String(values.get('code')).trim() }, null, false);
+        await onLogin();
+      }
+    } catch (problem) { setError(problem.message); }
+    finally { setBusy(false); }
+  }
+  return <section className="panel login">
+    <h1>Beim Vereinskalender anmelden</h1>
+    <p>{stage ? 'Wenn deine Angaben zu einem aktiven Vereinsprofil passen, erhältst du einen Einmalcode per E-Mail.' :
+      'Melde dich mit deinen beim Verein hinterlegten Kontaktdaten an.'}</p>
+    <form onSubmit={submit} key={String(stage)}>
+      {stage ? <label>Einmalcode<input name="code" autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6,10}" autoFocus required /></label> :
+        <><label>E-Mail-Adresse<input name="email" type="email" autoComplete="email" maxLength={254} required /></label>
+          <label>Österreichische Handynummer<input name="phone" type="tel" inputMode="tel" autoComplete="tel-national" placeholder="0664 …" maxLength={64} required /></label>
+          <p className="muted hint">Gib deine Nummer mit der führenden 0 ein.</p></>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <button className="primary" disabled={busy}>{busy ? 'Bitte warten …' : stage ? 'Anmelden' : 'Einmalcode anfordern'}</button>
+      {stage && <button type="button" disabled={busy} onClick={() => { setStage(false); setError(''); }}>Daten ändern oder neuen Code anfordern</button>}
+    </form>
+    <details className="install"><summary>Datenschutzhinweis</summary><PrivacyText settings={settings} /></details>
+    <Install />
+  </section>;
+}
+
+function Calendar({ selected, setSelected, mode, setMode, events, categories, openEvent, tab }) {
+  const current = today();
+  const [start, end] = period(selected, mode);
+  const annualHolidays = { ...holidays(Number(start.slice(0, 4))), ...holidays(Number(end.slice(0, 4))) };
+  const perDay = new Map();
+  for (const event of events) perDay.set(event.event_date, (perDay.get(event.event_date) || 0) + 1);
+  function step(direction) {
+    if (mode === 'Tag' || mode === 'Woche') setSelected(shiftDay(selected, direction * (mode === 'Woche' ? 7 : 1)));
+    else setSelected(shiftMonth(selected, direction * (mode === 'Jahr' ? 12 : 1)));
+  }
+  const title = mode === 'Tag' ? displayDay(selected) : mode === 'Woche'
+    ? numericDay(start) + ' – ' + numericDay(shiftDay(end, -1)) : mode === 'Jahr' ? selected.slice(0, 4) : displayMonth(selected);
+  const gridStart = mode === 'Monat' ? period(start, 'Woche')[0] : start;
+  const gridDays = mode === 'Monat' ? Array.from({ length: 42 }, (_, index) => shiftDay(gridStart, index)) :
+    mode === 'Woche' ? Array.from({ length: 7 }, (_, index) => shiftDay(start, index)) : [];
+  const visibleEvents = tab === 'Termine' ? events : events.filter(event => event.event_date === selected);
+  const canStepBack = Number(selected.slice(0, 4)) > 1 || selected > '0001-01-07';
+  const canStepForward = Number(selected.slice(0, 4)) < 9998;
+  return <>
+    <section className="panel calendar"><h1>{tab}</h1>
+      <div className="segmented" aria-label="Kalenderansicht">{modes.map(item => <button key={item} type="button"
+        aria-pressed={mode === item} onClick={() => setMode(item)}>{item}</button>)}</div>
+      <div className="toolbar">
+        <button onClick={() => step(-1)} disabled={!canStepBack} aria-label="Vorheriger Zeitraum">‹</button>
+        <h2 aria-live="polite">{title}</h2>
+        <button onClick={() => step(1)} disabled={!canStepForward} aria-label="Nächster Zeitraum">›</button>
+        <button onClick={() => setSelected(current)}>Heute</button>
+      </div>
+      {tab === 'Kalender' && gridDays.length > 0 && <div className="month-grid">
+        {['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'].map(weekday => <div className="weekday" key={weekday}>{weekday}</div>)}
+        {gridDays.map(day => <button type="button" key={day}
+          className={annualHolidays[day] ? 'holiday' : ''}
+          data-outside={day < start || day >= end}
+          aria-pressed={day === selected} aria-current={day === current ? 'date' : undefined}
+          aria-label={[displayDay(day), annualHolidays[day], perDay.has(day) && perDay.get(day) + ' Termine'].filter(Boolean).join(', ')}
+          onClick={() => setSelected(day)}>
+          <span>{Number(day.slice(-2))}</span>{perDay.has(day) && <small aria-hidden="true">{perDay.get(day)}</small>}
+        </button>)}
+      </div>}
+      {tab === 'Kalender' && mode === 'Jahr' && <div className="year-grid">{Array.from({ length: 12 }, (_, index) => {
+        const month = shiftMonth(start, index);
+        const amount = events.filter(event => event.event_date.startsWith(month.slice(0, 7))).length;
+        return <button key={month} onClick={() => { setSelected(month); setMode('Monat'); }}>{displayMonth(month)} <small>{amount}</small></button>;
+      })}</div>}
+      {tab === 'Kalender' && annualHolidays[selected] && <p className="holiday-name">{annualHolidays[selected]}</p>}
+      {tab === 'Kalender' && Object.entries(annualHolidays).some(([day]) => day >= start && day < end) &&
+        <details className="install"><summary>Feiertage im Zeitraum</summary><ul className="holiday-list">
+          {Object.entries(annualHolidays).filter(([day]) => day >= start && day < end).sort(([a], [b]) => a.localeCompare(b))
+            .map(([day, name]) => <li key={day}>{numericDay(day)} · {name}</li>)}</ul></details>}
+    </section>
+    <section className="panel">
+      <h2>{tab === 'Termine' ? 'Termine im Zeitraum' : displayDay(selected)}</h2>
+      {!visibleEvents.length && <p className="muted">Für diese Auswahl sind keine Termine eingetragen.</p>}
+      <ul className="event-list">{visibleEvents.map(event => {
+        const category = categories.find(item => item.id === event.category_id);
+        return <li key={event.id}><button className="event-card" onClick={() => openEvent(event.id)}>
+          <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr{event.location ? ' · ' + event.location : ''}</span></span>
+          {category && <span className="category"><span className="dot" style={{ background: category.color }} />{category.name}</span>}
+        </button></li>;
+      })}</ul>
+    </section>
+  </>;
+}
+
+function EventForm({ event, day, categories, onSave, onCancel, pending }) {
+  return <form onSubmit={submit => {
+    submit.preventDefault();
+    const data = Object.fromEntries(new FormData(submit.currentTarget));
+    onSave({ ...data, id: event?.id });
+  }}>
+    <label>Titel<input name="title" defaultValue={event?.title} maxLength={160} required autoFocus /></label>
+    <label>Kategorie<select name="category_id" defaultValue={event?.category_id} required>
+      {categories.map(category => <option value={category.id} key={category.id}>{category.name}</option>)}</select></label>
+    <label>Datum<input name="event_date" type="date" defaultValue={event?.event_date || day} required /></label>
+    <div className="columns"><label>Beginn<input name="start_time" type="time" defaultValue={event?.start_time.slice(0, 5) || '18:00'} required /></label>
+      <label>Ende<input name="end_time" type="time" defaultValue={event?.end_time.slice(0, 5) || '20:00'} required /></label></div>
+    <p className="muted hint">Eine frühere Endzeit gilt für den Folgetag.</p>
+    <label>Ort<input name="location" defaultValue={event?.location} maxLength={240} /></label>
+    <label>Beschreibung<textarea name="description" rows={4} defaultValue={event?.description} maxLength={10000} /></label>
+    <div className="buttons"><button className="primary" disabled={pending || !categories.length}>Termin speichern</button>
+      <button type="button" onClick={onCancel}>Abbrechen</button></div>
+  </form>;
+}
+
+function download(event) {
+  const url = URL.createObjectURL(new Blob([calendarFile(event)], { type: 'text/calendar;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'hypercane-termin.ics';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function PollForm({ poll, pending, submit, cancel }) {
+  const existing = poll ? [...poll.poll_options].sort((a, b) => a.position - b.position) : [];
+  const [options, setOptions] = useState(poll ? existing.map(item => item.label) : ['', '']);
+  const [error, setError] = useState('');
+  return <form onSubmit={event => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    try {
+      const closes = viennaInstant(data.get('closes'));
+      setError('');
+      submit({ id: poll?.id, question: data.get('question'), multiple: data.get('multiple') === 'on', closes, options });
+    } catch (issue) { setError(issue.message); }
+  }}>
+    <label>Frage<input name="question" defaultValue={poll?.question} maxLength={500} required /></label>
+    {options.map((option, index) => <label key={index}>Antwort {index + 1}<input required maxLength={240}
+      value={option} onChange={event => setOptions(options.map((other, idx) => idx === index ? event.target.value : other))} /></label>)}
+    <div className="buttons">
+      <button type="button" disabled={options.length >= 6} onClick={() => setOptions([...options, ''])}>Antwort hinzufügen</button>
+      <button type="button" disabled={options.length <= 2} onClick={() => setOptions(options.slice(0, -1))}>Letzte Antwort entfernen</button>
+    </div>
+    <label className="check"><input type="checkbox" name="multiple" defaultChecked={poll?.multiple_choice} />Mehrere Antworten erlauben</label>
+    <label>Ablaufdatum und Uhrzeit (Wien)<input name="closes" type="datetime-local"
+      defaultValue={poll ? localDateTime(poll.closes_at) : shiftDay(today(), 1) + 'T20:00'} required /></label>
+    {error && <p role="alert" className="error">{error}</p>}
+    <div className="buttons"><button className="primary" disabled={pending}>Umfrage speichern</button><button type="button" onClick={cancel}>Abbrechen</button></div>
+  </form>;
+}
+
+function Poll({ poll, admin, pending, perform, reload, edit }) {
+  const [selected, setSelected] = useState(poll.selected);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const closed = poll.is_closed || Date.parse(poll.closes_at) <= now;
+  const sorted = [...poll.poll_options].sort((a, b) => a.position - b.position);
+  return <article className="subpanel"><h3>{poll.question}</h3>
+    <p className="muted">{closed ? 'Abstimmung beendet am ' : 'Abstimmung bis '}{displayInstant(closed && poll.closed_at ? poll.closed_at : poll.closes_at)}</p>
+    <form onSubmit={event => { event.preventDefault(); perform('vote', { id: poll.id, options: selected }, reload); }}>
+      <fieldset disabled={closed || pending}><legend>{poll.multiple_choice ? 'Mehrere Antworten möglich' : 'Eine Antwort möglich'}</legend>
+        {sorted.map(option => <label className="check" key={option.id}>
+          <input type={poll.multiple_choice ? 'checkbox' : 'radio'} name={poll.id} checked={selected.includes(option.id)}
+            onChange={event => setSelected(poll.multiple_choice ? event.target.checked
+              ? [...selected, option.id] : selected.filter(id => id !== option.id) : [option.id])} />
+          <span>{option.label} · {poll.totals.find(item => item.option_id === option.id)?.votes ?? 0}</span></label>)}
+      </fieldset>
+      {!closed && <div className="buttons"><button className="primary" disabled={pending || !selected.length}>Abstimmen</button>
+        {poll.selected.length > 0 && <button type="button" disabled={pending} onClick={() => perform('vote', { id: poll.id, options: [] }, reload)}>Stimme zurückziehen</button>}</div>}
+    </form>
+    {admin && <div className="buttons">
+      {!closed && <><button disabled={pending} onClick={() => edit(poll)}>Umfrage bearbeiten</button>
+        <button disabled={pending} onClick={() => perform('poll-close', { id: poll.id }, reload)}>Umfrage schließen</button></>}
+      <button className="danger" disabled={pending} onClick={() => {
+        if (confirm('Umfrage und alle Stimmen endgültig löschen?')) perform('poll-delete', { id: poll.id }, reload);
+      }}>Umfrage löschen</button>
+    </div>}
+  </article>;
+}
+
+function Extras({ content, account, pending, perform, reload, event, date }) {
+  const [editing, setEditing] = useState(null);
+  const admin = account.role !== 'member';
+  return <section className="panel">
+    <h2>Umfragen und Plakate</h2>
+    {!content.polls.length && !content.files.length && <p className="muted">Für diese Auswahl gibt es keine Umfragen oder Plakate.</p>}
+    {content.files.length > 0 && <ul className="files">{content.files.map(file => {
+      const href = '/api/attachment?id=' + file.id;
+      return <li key={file.id}>{file.extension !== 'pdf' && <a href={href} target="_blank" rel="noreferrer">
+        <img src={href} alt={file.title} loading="lazy" /></a>}<a href={href} target="_blank" rel="noreferrer">
+        {file.extension === 'pdf' ? 'PDF laden · ' : 'Bild öffnen · '}{file.title}</a></li>;
+    })}</ul>}
+    {content.polls.map(poll => <Poll key={poll.id + ':' + poll.selected.join(',')} poll={poll} admin={admin} pending={pending}
+      perform={perform} reload={reload} edit={setEditing} />)}
+    {admin && (editing ? <PollForm key={editing.id || 'new'} poll={editing.id ? editing : null} pending={pending}
+      cancel={() => setEditing(null)} submit={values => perform('poll-save', { ...values, event, date }, async () => {
+        setEditing(null); await reload();
+      })} /> : <button disabled={pending} onClick={() => setEditing({})}>Umfrage erstellen</button>)}
+  </section>;
+}
+
+function Detail({ detail, account, pending, perform, reload, edit, goBack }) {
+  const [comment, setComment] = useState(null);
+  const { event, comments, attendees, names } = detail;
+  const admin = account.role !== 'member';
+  const mayEdit = admin || event.created_by === account.member_id;
+  const answer = attendees.find(person => person.member_id === account.member_id)?.response;
+  return <>
+    <button className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
+    <section className="panel">
+      <h1>{event.title}</h1>
+      <p>{displayDay(event.event_date)} · {event.start_time.slice(0, 5)}–{event.end_time.slice(0, 5)} Uhr{event.end_time < event.start_time ? ' (Ende am Folgetag)' : ''}</p>
+      {event.location && <p><strong>Ort</strong> {event.location}</p>}
+      {event.description && <p className="prose">{event.description}</p>}
+      <div className="buttons"><button onClick={() => download(event)}>Als .ics speichern</button>
+        {mayEdit && <button onClick={() => edit(event)}>Termin bearbeiten</button>}
+        {mayEdit && <button disabled={pending} className="danger" onClick={() => {
+          if (confirm('Diesen Termin endgültig löschen?')) perform('event-delete', { id: event.id }, goBack);
+        }}>Termin löschen</button>}</div>
+    </section>
+    <section className="panel"><h2>Teilnahme</h2>
+      <div className="buttons">{Object.entries(rsvp).map(([key, name]) => <button key={key} type="button"
+        aria-pressed={answer === key} disabled={pending} onClick={() => perform('rsvp', { id: event.id, value: key }, reload)}>{name}</button>)}</div>
+      <ul className="participants">{Object.entries(rsvp).map(([key, name]) => {
+        const group = attendees.filter(person => person.response === key);
+        return <li key={key}><strong>{name} ({group.length})</strong>
+          {group.length > 0 && <div>{group.map(person => names[person.member_id] || 'Vereinsmitglied').join(', ')}</div>}</li>;
+      })}</ul>
+    </section>
+    <section className="panel"><h2>Kommentare</h2>
+      {comments.length === 0 && <p className="muted">Es gibt noch keine Kommentare.</p>}
+      {comments.map(item => <article className="subpanel" key={item.id}>
+        <strong>{names[item.created_by] || 'Vereinsmitglied'}</strong>
+        <p className="prose">{item.body}</p>
+        {(admin || item.created_by === account.member_id) && <div className="buttons">
+          <button onClick={() => setComment(item)}>Bearbeiten</button>
+          <button className="danger" disabled={pending} onClick={() => {
+            if (confirm('Kommentar endgültig löschen?')) perform('comment-delete', { id: item.id }, reload);
+          }}>Löschen</button>
+        </div>}
+      </article>)}
+      <form key={comment?.id || 'new'} onSubmit={submit => {
+        submit.preventDefault();
+        const form = submit.currentTarget;
+        const text = new FormData(form).get('text');
+        perform('comment-save', { id: comment?.id, event: event.id, text }, async () => {
+          form.reset(); setComment(null); await reload();
+        });
+      }}>
+        <label>{comment ? 'Kommentar bearbeiten' : 'Neuer Kommentar'}<textarea name="text" defaultValue={comment?.body} rows={3} maxLength={4000} required /></label>
+        <div className="buttons"><button disabled={pending} className="primary">Kommentar speichern</button>
+          {comment && <button type="button" onClick={() => setComment(null)}>Abbrechen</button>}</div>
+      </form>
+    </section>
+    <Extras content={detail} account={account} pending={pending} perform={perform} reload={reload} event={event.id} />
+  </>;
+}
+
+export function ClubApp() {
+  const [settings, setSettings] = useState(initialSettings);
+  const [account, setAccount] = useState(undefined);
+  const [tab, setTab] = useState('Kalender');
+  const [selected, setSelected] = useState(today);
+  const [mode, setMode] = useState('Monat');
+  const [start, end] = period(selected, mode);
+  const [events, setEvents] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [detail, setDetail] = useState(null);
+  const [form, setForm] = useState(null);
+  const [daily, setDaily] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const mainRef = useRef(null);
+  const detailRequest = useRef(0);
+
+  const updateAccount = async () => setAccount(await api('account'));
+  function handleError(problem) {
+    if (problem.status === 401) {
+      setAccount(null); setEvents([]); setDetail(null); setForm(null); setDaily(null);
+    }
+    setError(problem.message);
+  }
+
+  useEffect(() => {
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+    api('settings').then(setSettings).catch(handleError);
+    updateAccount().catch(problem => {
+      if (problem.status !== 401) handleError(problem);
+      setAccount(null);
+    });
+  }, []);
+
+  useEffect(() => {
+    function recheck() {
+      if (!account || document.visibilityState !== 'visible') return;
+      updateAccount().catch(handleError);
+    }
+    document.addEventListener('visibilitychange', recheck);
+    return () => document.removeEventListener('visibilitychange', recheck);
+  }, [account]);
+
+  const member = account?.member_id;
+  const privacy = account?.privacy_accepted_at;
+
+  useEffect(() => {
+    if (!member || !privacy) return;
+    let active = true;
+    api('categories').then(data => { if (active) setCategories(data); }).catch(problem => { if (active) handleError(problem); });
+    return () => { active = false; };
+  }, [member, privacy, revision]);
+
+  useEffect(() => {
+    if (!member || !privacy) return;
+    let active = true;
+    setLoading(true);
+    setEvents([]);
+    api('events', undefined, { start, end }).then(data => { if (active) setEvents(data); })
+      .catch(problem => { if (active) handleError(problem); }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [member, privacy, start, end, revision]);
+
+  useEffect(() => {
+    if (!member || !privacy || tab !== 'Kalender') return;
+    let active = true;
+    setDaily(null);
+    api('day', undefined, { date: selected }).then(data => { if (active) setDaily(data); })
+      .catch(problem => { if (active) handleError(problem); });
+    return () => { active = false; };
+  }, [member, privacy, tab, selected, revision]);
+
+  function back() {
+    detailRequest.current++;
+    setDetail(null); setForm(null);
+    setRevision(value => value + 1);
+    mainRef.current?.focus();
+  }
+
+  async function openEvent(id) {
+    const request = ++detailRequest.current;
+    try {
+      const result = await api('detail', undefined, { id });
+      if (request !== detailRequest.current) return;
+      setDetail(result); setForm(null);
+      mainRef.current?.focus();
+    } catch (problem) { if (request === detailRequest.current) handleError(problem); }
+  }
+
+  async function perform(action, data, then) {
+    if (pending) return;
+    setPending(true);
+    setError('');
+    try { await api(action, data); if (then) await then(); }
+    catch (problem) { handleError(problem); }
+    finally { setPending(false); }
+  }
+
+  const nav = ['Kalender', 'Termine', ...(account && account.role !== 'member' ? ['Verwaltung'] : [])];
+  const admin = account && account.role !== 'member';
+  return <>
+    <a className="skip" href="#main">Zum Inhalt</a>
+    <header><div className="header-inner"><Brand settings={settings} />
+      {account && <button className="sign-out" disabled={pending} onClick={() => perform('logout', {}, () => {
+        back(); setAccount(null); setEvents([]); setDaily(null); setTab('Kalender');
+      })}>Abmelden</button>}</div></header>
+    <main id="main" ref={mainRef} tabIndex={-1}>
+      {error && <p className="error" role="alert">{error}</p>}
+      {account === undefined ? <p role="status">Vereinskalender wird geladen …</p> :
+        account === null ? <Login settings={settings} onLogin={async () => { setError(''); await updateAccount(); }} /> :
+        !privacy ? <section className="panel"><h1>Datenschutzhinweis</h1><PrivacyText settings={settings} />
+          <button className="primary" disabled={pending || !settings.privacy_notice}
+            onClick={() => perform('privacy', {}, updateAccount)}>Ich habe den Datenschutzhinweis zur Kenntnis genommen</button></section> :
+        <>
+          {form ? <section className="panel"><h1>{form.id ? 'Termin bearbeiten' : 'Termin erstellen'}</h1>
+            <EventForm event={form.id ? form : null} day={selected} categories={categories} pending={pending}
+              onCancel={() => setForm(null)} onSave={values => perform('event-save', values, async () => {
+                setSelected(values.event_date); setRevision(value => value + 1); setForm(null);
+                if (values.id) await openEvent(values.id);
+              })} /></section> :
+          detail ? <Detail key={detail.event.id} detail={detail} account={account} pending={pending} perform={perform}
+            reload={() => openEvent(detail.event.id)} edit={setForm} goBack={back} /> :
+          tab === 'Verwaltung' && admin ? <Administration account={account} settings={settings} categories={categories}
+            busy={pending} perform={perform} api={api} newEvent={() => setForm({})} reload={async () => {
+              setSettings(await api('settings')); setRevision(value => value + 1);
+            }} /> :
+          <>
+            <div className="top-actions"><button className="primary" onClick={() => { setError(''); setForm({}); }}>+ Termin erstellen</button><Install /></div>
+            {loading && <p className="muted" role="status">Termine werden geladen …</p>}
+            <Calendar selected={selected} setSelected={setSelected} mode={mode} setMode={setMode} events={events}
+              categories={categories} openEvent={openEvent} tab={tab} />
+            {tab === 'Kalender' && daily && <Extras key={selected} content={daily} account={account} pending={pending}
+              perform={perform} reload={() => setRevision(value => value + 1)} date={selected} />}
+          </>}
+        </>}
+    </main>
+    {privacy && <nav aria-label="Hauptnavigation">{nav.map(item => <button key={item} aria-current={tab === item ? 'page' : undefined}
+      onClick={() => { back(); setTab(item); setError(''); }}>{item}</button>)}</nav>}
+  </>;
+}
