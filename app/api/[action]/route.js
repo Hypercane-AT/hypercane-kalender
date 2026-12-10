@@ -123,8 +123,32 @@ async function eventDetail(client, auth, id) {
   const [event, comments, attendees] = results.map(checked);
   if (!event) return response({ error: 'Dieser Termin ist nicht mehr verfügbar.' }, 404);
   const names = Object.fromEntries(checked(users).map(user => [user.id, user.name]));
-  const content = await dayContent(client, auth, 'event_id', id);
-  return response({ event, comments, attendees, names, ...content });
+  const [content, leagueParticipation] = await Promise.all([
+    dayContent(client, auth, 'event_id', id),
+    readLeagueParticipation(client, auth, event),
+  ]);
+  return response({ event, comments, attendees, names, leagueParticipation, ...content });
+}
+
+async function readLeagueParticipation(client, auth, event) {
+  if (!event.team_id) return null;
+  const [category, team, player] = (await Promise.all([
+    client.from('categories').select('captain_editable').eq('id', event.category_id).maybeSingle(),
+    client.from('teams').select('name,captain_id,deputy_captain_id').eq('id', event.team_id).maybeSingle(),
+    client.from('team_members').select('member_id').eq('team_id', event.team_id)
+      .eq('member_id', auth.member_id).maybeSingle(),
+  ])).map(checked);
+  if (!category?.captain_editable) return null;
+
+  const start = Date.parse(event.starts_at);
+  const end = event.league_rsvp_deadline ? Math.min(start, Date.parse(event.league_rsvp_deadline)) : start;
+  return {
+    teamName: team?.name ?? null,
+    closesAt: new Date(end).toISOString(),
+    yes: event.league_rsvp_yes,
+    no: event.league_rsvp_no,
+    mayRespond: Boolean(player || team?.captain_id === auth.member_id || team?.deputy_captain_id === auth.member_id),
+  };
 }
 
 async function dayContent(client, auth, key, value) {
@@ -323,12 +347,33 @@ async function mutate(client, auth, action, body) {
     const record = checked(await client.from('events').delete().eq('id', body.id).select('id').maybeSingle());
     return record ? neutral() : response({ error: 'Termin konnte nicht gelöscht werden.' }, 403);
   }
-  if (action === 'rsvp' && uuid(body.id) && ['going', 'maybe', 'declined'].includes(body.value)) {
+  if (action === 'league-rsvp-settings') {
+    if (auth.role !== 'super_admin' && auth.role !== 'co_admin') {
+      return response({ error: 'Nur Haupt- und Nebenadmins dürfen die Teilnahmeoptionen ändern.' }, 403);
+    }
+    const { id, yes, no, closesAt = null } = body;
+    if (!uuid(id) || !text(yes, 80, true) || !text(no, 80, true) ||
+      (closesAt !== null && (!text(closesAt, 40, true) || !Number.isFinite(Date.parse(closesAt))))) return badInput();
+    if (yes.trim().toLowerCase() === no.trim().toLowerCase()) {
+      return response({ error: 'Bitte gib für jede Antwort einen eigenen Text ein.' }, 400);
+    }
+    const saved = checked(await client.rpc('set_league_rsvp_settings', {
+      target_event: id, yes_label: yes, no_label: no,
+      closes_at: closesAt === null ? null : new Date(closesAt).toISOString(),
+    }));
+    return saved ? neutral() : response({
+      error: 'Die Einstellungen konnten nicht gespeichert werden. Prüfe, ob die Frist offen und spätestens beim Spielbeginn ist.',
+    }, 409);
+  }
+  if (action === 'rsvp' && uuid(body.id) && ['going', 'declined'].includes(body.value)) {
+    const blocked = () => response({ error: 'Die Teilnahmefrist ist abgelaufen oder du bist dieser Mannschaft nicht zugeordnet.' }, 403);
     const existing = await client.from('event_rsvps').insert({ event_id: body.id, member_id: auth.member_id, response: body.value });
     if (existing.error?.code === '23505') {
-      checked(await client.from('event_rsvps').update({ response: body.value })
-        .eq('event_id', body.id).eq('member_id', auth.member_id));
+      const updated = await client.from('event_rsvps').update({ response: body.value }).eq('event_id', body.id)
+        .eq('member_id', auth.member_id).select('member_id').maybeSingle();
+      if (updated.error?.code === '42501' || !checked(updated)) return blocked();
     } else {
+      if (existing.error?.code === '42501') return blocked();
       checked(existing);
     }
     return neutral();
