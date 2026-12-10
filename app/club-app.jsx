@@ -107,16 +107,24 @@ function eventLastCalendarDay(event) {
 
 function CalendarMarkers({ items, categoriesById }) {
   if (!items.length) return null;
-  const extra = items.length - 3;
+  const rows = [items.slice(0, 3), items.slice(3, 5)].filter(row => row.length > 0);
+  const extra = items.length - 5;
+
   return <span aria-hidden="true" style={{
-    display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 2, minHeight: 12, marginTop: 2,
+    display: 'grid', gap: 2, margin: '3px auto 0', width: 'clamp(22px, 8vw, 40px)',
   }}>
-    {items.slice(0, 3).map(event => <span key={event.id} style={{
-      width: extra > 0 ? 4 : 7, height: 5, borderRadius: 2,
-      backgroundColor: categoriesById.get(event.category_id)?.color || '#46596b',
-      border: '1px solid rgba(22, 40, 58, 0.45)',
-    }} />)}
-    {extra > 0 && <span style={{ fontSize: '0.625rem', lineHeight: 1 }}>+{extra > 99 ? '99' : extra}</span>}
+    {rows.map((row, index) => <span key={index} style={{
+      display: 'flex', alignItems: 'center', gap: 2, minHeight: 6,
+    }}>
+      {row.map(event => <span key={event.id} style={{
+        flex: '1 1 0', minWidth: 0, height: 6, borderRadius: 2,
+        backgroundColor: categoriesById.get(event.category_id)?.color || '#46596b',
+        boxShadow: 'inset 0 0 0 1px rgba(22, 40, 58, 0.35)',
+      }} />)}
+      {index === 1 && extra > 0 && <span style={{
+        fontSize: '0.625rem', lineHeight: 1, fontWeight: 700, whiteSpace: 'nowrap',
+      }}>{extra > 99 ? '99+' : '+' + extra}</span>}
+    </span>)}
   </span>;
 }
 
