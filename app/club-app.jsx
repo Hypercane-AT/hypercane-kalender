@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Administration } from './admin';
 import { calendarFile, today, shiftDay, shiftMonth, period, holidays, displayDay, displayMonth,
   numericDay, displayInstant, viennaInstant, localDateTime } from '../lib/calendar.mjs';
@@ -12,7 +12,8 @@ const initialSettings = { club_name: 'Hypercane Kalender' };
 
 async function api(action, data, query, retry = true) {
   const request = await fetch('/api/' + action + (query ? '?' + new URLSearchParams(query) : ''), {
-    ...(data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {}),
+    ...(data instanceof FormData ? { method: 'POST', body: data } :
+      data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {}),
     cache: 'no-store',
   });
   if (request.status === 401 && retry) {
@@ -20,7 +21,7 @@ async function api(action, data, query, retry = true) {
     await refreshing;
     return api(action, data, query, false);
   }
-  const result = await request.json();
+  const result = await request.json().catch(() => ({ error: 'Der Server konnte die Anfrage nicht beantworten.' }));
   if (!request.ok) throw Object.assign(new Error(result.error), { status: request.status });
   return result;
 }
@@ -379,18 +380,264 @@ function Poll({ poll, admin, pending, perform, reload, edit, eventPoll }) {
   </article>;
 }
 
+const posterMaxBytes = 600_000;
+
+async function preparePoster(file) {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) &&
+      (file.type || !/\.(?:png|jpe?g|webp)$/i.test(file.name))) {
+    throw new Error('Bitte wähle ein PNG-, JPEG- oder WebP-Bild.');
+  }
+  const original = URL.createObjectURL(file);
+  const image = new Image();
+  image.src = original;
+
+  try {
+    try { await image.decode(); } catch { throw new Error('Das Bild konnte nicht geöffnet werden.'); }
+    const longest = Math.max(image.naturalWidth, image.naturalHeight);
+    if (!longest) throw new Error('Das Bild konnte nicht geöffnet werden.');
+    const header = new Uint8Array(await file.slice(0, 21).arrayBuffer());
+    const magic = String.fromCharCode(...header.slice(8, 12));
+    const animated = String.fromCharCode(...header.slice(12, 16)) === 'VP8X' && (header[20] & 2);
+    if (magic === 'WEBP' && !animated && file.size <= posterMaxBytes && longest <= 2000) return file;
+
+    let scale = Math.min(1, 2000 / longest);
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Die Bildumwandlung ist in diesem Browser nicht verfügbar.');
+    for (let attempt = 0; attempt < 4; attempt++) {
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.86, 0.77, 0.68]) {
+        const result = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', quality));
+        if (result?.type !== 'image/webp') {
+          throw new Error('Dieser Browser kann keine WebP-Dateien erstellen. Wähle eine fertige WebP-Datei oder verwende einen anderen Browser.');
+        }
+        if (result.size <= posterMaxBytes) return result;
+      }
+      scale *= 0.8;
+    }
+    throw new Error('Das Bild lässt sich nicht auf 600 KB verkleinern. Bitte wähle ein kleineres Bild.');
+  } finally {
+    URL.revokeObjectURL(original);
+  }
+}
+
+function PosterUpload({ eventId, pending, perform, reload }) {
+  const [open, setOpen] = useState(false);
+  const [photo, setPhoto] = useState(null);
+  const [preview, setPreview] = useState('');
+  const [preparing, setPreparing] = useState(false);
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (!photo) {
+      setPreview('');
+      return;
+    }
+    const url = URL.createObjectURL(photo);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [photo]);
+
+  return <div className="subpanel">
+    {saved && <p role="status">Plakat wurde hinzugefügt.</p>}
+    {open ? <form onSubmit={submit => {
+      submit.preventDefault();
+      if (!photo || preparing || pending) return;
+      const title = new FormData(submit.currentTarget).get('title');
+      const data = new FormData();
+      data.set('event_id', eventId);
+      data.set('title', title);
+      data.set('file', photo, 'plakat.webp');
+      perform('poster-upload', data, async () => {
+        setOpen(false);
+        setPhoto(null);
+        setSaved(true);
+        await reload();
+      });
+    }}>
+      <label>Plakattitel<input name="title" maxLength={160} required /></label>
+      <label>Bild auswählen<input type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+        disabled={pending || preparing} onChange={async event => {
+          const file = event.target.files?.[0];
+          setError('');
+          setPhoto(null);
+          if (!file) return;
+          setPreparing(true);
+          try { setPhoto(await preparePoster(file)); }
+          catch (problem) { setError(problem.message); }
+          finally { setPreparing(false); }
+        }} /></label>
+      <p className="muted hint">PNG, JPEG oder WebP. Gespeichert wird WebP mit höchstens 600 KB.</p>
+      {preparing && <p role="status">Bild wird vorbereitet …</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      {photo && preview && <figure style={{ margin: 0 }}>
+        <img src={preview} alt="Vorschau des Plakats" style={{ maxWidth: '100%', maxHeight: '18rem', objectFit: 'contain' }} />
+        <figcaption>{Math.ceil(photo.size / 1000)} KB · WebP</figcaption>
+      </figure>}
+      <div className="buttons">
+        <button className="primary" disabled={!photo || pending || preparing}>Plakat hochladen</button>
+        <button type="button" disabled={pending || preparing} onClick={() => {
+          setOpen(false); setPhoto(null); setError('');
+        }}>Abbrechen</button>
+      </div>
+    </form> : <button type="button" disabled={pending} onClick={() => {
+      setSaved(false); setOpen(true);
+    }}>Plakat hinzufügen</button>}
+  </div>;
+}
+
+function PosterViewer({ file, close }) {
+  const dialog = useRef(null);
+  const viewport = useRef(null);
+  const pointers = useRef(new Map());
+  const anchor = useRef(null);
+  const scale = useRef(1);
+  const imageSize = useRef(null);
+  const [fittedSize, setFittedSize] = useState(null);
+  const [zoom, setZoom] = useState(1);
+
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => { if (element.open) element.close(); };
+  }, []);
+
+  function fitImage() {
+    const surface = viewport.current;
+    const natural = imageSize.current;
+    if (!natural || !surface.clientWidth || !surface.clientHeight) return;
+    const ratio = Math.min(surface.clientWidth / natural.width, surface.clientHeight / natural.height);
+    setFittedSize({ width: natural.width * ratio, height: natural.height * ratio });
+  }
+
+  useEffect(() => {
+    const surface = viewport.current;
+    const observer = new ResizeObserver(fitImage);
+    observer.observe(surface);
+    return () => observer.disconnect();
+  }, []);
+
+  function changeZoom(factor, clientX, clientY) {
+    const surface = viewport.current;
+    const rect = surface.getBoundingClientRect();
+    const x = clientX === undefined ? rect.width / 2 : clientX - rect.left;
+    const y = clientY === undefined ? rect.height / 2 : clientY - rect.top;
+    const previous = scale.current;
+    const next = Math.max(1, Math.min(4, previous * factor));
+    if (next === previous) return;
+    const natural = imageSize.current;
+    if (!natural) return;
+    const fit = Math.min(surface.clientWidth / natural.width, surface.clientHeight / natural.height);
+    const origin = (viewportSide, imageSide, zoomLevel) => Math.max(0, (viewportSide - imageSide * fit * zoomLevel) / 2);
+    function scrollAfter(scroll, point, viewportSide, imageSide) {
+      return (scroll + point - origin(viewportSide, imageSide, previous)) * next / previous
+        + origin(viewportSide, imageSide, next) - point;
+    }
+    anchor.current = {
+      left: scrollAfter(surface.scrollLeft, x, surface.clientWidth, natural.width),
+      top: scrollAfter(surface.scrollTop, y, surface.clientHeight, natural.height),
+    };
+    scale.current = next;
+    setZoom(next);
+  }
+
+  useLayoutEffect(() => {
+    if (anchor.current) {
+      viewport.current.scrollTo(anchor.current);
+      anchor.current = null;
+    }
+  }, [zoom]);
+
+  useEffect(() => {
+    const surface = viewport.current;
+    function wheel(event) {
+      event.preventDefault();
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 80 : 1);
+      changeZoom(Math.exp(-Math.max(-120, Math.min(120, delta)) * 0.003), event.clientX, event.clientY);
+    }
+    surface.addEventListener('wheel', wheel, { passive: false });
+    return () => surface.removeEventListener('wheel', wheel);
+  }, []);
+
+  function removePointer(event) {
+    pointers.current.delete(event.pointerId);
+  }
+
+  return <dialog ref={dialog} onClose={close} aria-label={file.title} style={{
+    width: 'min(96vw, 75rem)', maxWidth: 'none', height: '92dvh', maxHeight: 'none',
+    padding: '0.65rem', border: '1px solid #c9d6db', borderRadius: '0.75rem',
+  }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.5rem' }}>
+      <div className="buttons">
+        <button type="button" autoFocus onClick={close}>Schließen</button>
+        <button type="button" aria-label="Verkleinern" disabled={zoom <= 1} onClick={() => changeZoom(1 / 1.4)}>−</button>
+        <button type="button" aria-label="Vergrößern" disabled={zoom >= 4} onClick={() => changeZoom(1.4)}>＋</button>
+        <button type="button" aria-label="Zoom zurücksetzen" disabled={zoom === 1} onClick={() => changeZoom(0)}>{Math.round(zoom * 100)} %</button>
+      </div>
+      <div ref={viewport} style={{
+        overflow: 'auto', minHeight: 0, flex: 1, touchAction: 'none', overscrollBehavior: 'contain', background: '#182b3b',
+        cursor: zoom > 1 ? 'grab' : 'default',
+      }} onPointerDown={event => {
+        if (event.button !== 0 || pointers.current.size >= 2) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      }} onPointerMove={event => {
+        const current = pointers.current;
+        const previous = current.get(event.pointerId);
+        if (!previous) return;
+        const next = { x: event.clientX, y: event.clientY };
+        current.set(event.pointerId, next);
+        if (current.size === 2) {
+          const other = [...current.entries()].find(([id]) => id !== event.pointerId)[1];
+          const distanceBefore = Math.hypot(previous.x - other.x, previous.y - other.y);
+          const distanceAfter = Math.hypot(next.x - other.x, next.y - other.y);
+          if (distanceBefore > 0) changeZoom(distanceAfter / distanceBefore, (next.x + other.x) / 2, (next.y + other.y) / 2);
+        } else if (scale.current > 1) {
+          event.currentTarget.scrollBy(previous.x - next.x, previous.y - next.y);
+        }
+      }} onPointerUp={removePointer} onPointerCancel={removePointer} onLostPointerCapture={removePointer}>
+        <div style={{
+          display: 'grid', placeItems: 'center', minWidth: '100%', minHeight: '100%',
+          width: fittedSize ? fittedSize.width * zoom : '100%',
+          height: fittedSize ? fittedSize.height * zoom : '100%',
+        }}>
+          <img src={'/api/attachment?id=' + file.id} alt={file.title} draggable={false} onLoad={event => {
+            const image = event.currentTarget;
+            imageSize.current = { width: image.naturalWidth, height: image.naturalHeight };
+            fitImage();
+          }} style={{
+            display: 'block', maxWidth: 'none', userSelect: 'none', objectFit: 'contain',
+            width: fittedSize ? fittedSize.width * zoom : '100%',
+            height: fittedSize ? fittedSize.height * zoom : '100%',
+          }} />
+        </div>
+      </div>
+    </div>
+  </dialog>;
+}
+
 function Extras({ content, account, pending, perform, reload, event, date }) {
   const [editing, setEditing] = useState(null);
+  const [poster, setPoster] = useState(null);
   const admin = account.role !== 'member';
   return <section className="panel">
     <h2>Umfragen und Plakate</h2>
     {!content.polls.length && !content.files.length && <p className="muted">Für diese Auswahl gibt es keine Umfragen oder Plakate.</p>}
     {content.files.length > 0 && <ul className="files">{content.files.map(file => {
       const href = '/api/attachment?id=' + file.id;
-      return <li key={file.id}>{file.extension !== 'pdf' && <a href={href} target="_blank" rel="noreferrer">
-        <img src={href} alt={file.title} loading="lazy" /></a>}<a href={href} target="_blank" rel="noreferrer">
-        {file.extension === 'pdf' ? 'PDF laden · ' : 'Bild öffnen · '}{file.title}</a></li>;
+      return <li key={file.id}>{file.extension === 'pdf'
+        ? <a href={href} target="_blank" rel="noreferrer">PDF laden · {file.title}</a>
+        : <button type="button" onClick={() => setPoster(file)} style={{ maxWidth: '100%', textAlign: 'left' }}>
+          <img src={href} alt="" loading="lazy" />
+          <span>{file.title} · Vergrößern</span>
+        </button>}</li>;
     })}</ul>}
+    {poster && <PosterViewer file={poster} close={() => setPoster(null)} />}
+    {event && account.role === 'super_admin' && <PosterUpload eventId={event} pending={pending}
+      perform={perform} reload={reload} />}
     {content.polls.map(poll => <Poll key={poll.id + ':' + poll.selected.join(',')} poll={poll} admin={admin} pending={pending}
       perform={perform} reload={reload} edit={setEditing} eventPoll={Boolean(event)} />)}
     {admin && (editing ? <PollForm key={editing.id || 'new'} poll={editing.id ? editing : null} pending={pending}
