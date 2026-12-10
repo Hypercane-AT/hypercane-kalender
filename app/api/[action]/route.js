@@ -180,6 +180,14 @@ export async function GET(request, { params }) {
     if (action === 'account') return response(auth);
     if (!auth.privacy_accepted_at) return response({ error: 'Bitte bestätige zuerst den Datenschutzhinweis.' }, 403);
     const query = request.nextUrl.searchParams;
+    if (action === 'teams') {
+      if (auth.role !== 'super_admin') {
+        return response({ error: 'Nur der Hauptadmin darf Mannschaften verwalten.' }, 403);
+      }
+      return response(checked(await client.from('teams')
+        .select('id,name,captain_id,deputy_captain_id,team_members(member_id)')
+        .order('name').order('id')));
+    }
     if (action === 'members' && auth.role === 'super_admin') {
       return response(checked(await client.from('members').select('id,name,email,phone,role,status').order('name')));
     }
@@ -232,8 +240,30 @@ async function memberSave(client, body) {
 }
 
 async function mutate(client, auth, action, body) {
-  if (['member-save', 'category-save', 'category-delete', 'settings-save'].includes(action) && auth.role !== 'super_admin') {
+  if (['member-save', 'category-save', 'category-delete', 'settings-save', 'team-save'].includes(action) && auth.role !== 'super_admin') {
     return response({ error: 'Nur der Hauptadmin darf diese Daten verwalten.' }, 403);
+  }
+  if (action === 'team-save') {
+    const { id = null, name, captain_id = null, deputy_captain_id = null, player_ids } = body;
+    if ([id, captain_id, deputy_captain_id].some(value => value !== null && !uuid(value)) ||
+      !text(name, 120, true) || !Array.isArray(player_ids) || !player_ids.every(uuid)) return badInput();
+    if (captain_id && deputy_captain_id && captain_id.toLowerCase() === deputy_captain_id.toLowerCase()) {
+      return response({ error: 'Kapitän und Stellvertreter müssen unterschiedliche Personen sein.' }, 400);
+    }
+    const result = await client.rpc('save_team', {
+      target_team: id, team_name: name, captain_member: captain_id,
+      deputy_member: deputy_captain_id, player_members: player_ids,
+    });
+    if (result.error?.code === '23505') {
+      return response({ error: 'Eine Mannschaft mit diesem Namen gibt es bereits.' }, 409);
+    }
+    if (result.error?.code === '23503') {
+      return response({ error: 'Ein ausgewähltes Mitglied ist nicht mehr verfügbar. Bitte lade die Verwaltung neu.' }, 409);
+    }
+    if (result.error?.code === 'P0001' && result.error.message === 'Die Mannschaft wurde nicht gefunden.') {
+      return response({ error: result.error.message }, 404);
+    }
+    return response({ id: checked(result) });
   }
   if (action === 'member-save') return await memberSave(client, body);
   if (action === 'category-save') {
