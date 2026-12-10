@@ -198,7 +198,10 @@ function eventEndDate(event) {
   );
 }
 
-function EventForm({ event, day, categories, onSave, onCancel, pending }) {
+function EventForm({ event, day, categories, teams, onSave, onCancel, pending }) {
+  const [categoryId, setCategoryId] = useState(event?.category_id ?? categories[0]?.id ?? '');
+  const [teamId, setTeamId] = useState(event?.team_id ?? '');
+  const league = categories.some(category => category.id === categoryId && category.captain_editable);
   const [startDate, setStartDate] = useState(event?.event_date || day);
   const [endDate, setEndDate] = useState(event ? eventEndDate(event) : day);
   const [error, setError] = useState('');
@@ -210,11 +213,23 @@ function EventForm({ event, day, categories, onSave, onCancel, pending }) {
       return;
     }
     setError('');
-    onSave({ ...data, id: event?.id });
+    onSave({ ...data, id: event?.id, team_id: league ? teamId : null });
   }}>
     <label>Titel<input name="title" defaultValue={event?.title} maxLength={160} required autoFocus /></label>
-    <label>Kategorie<select name="category_id" defaultValue={event?.category_id} required>
-      {categories.map(category => <option value={category.id} key={category.id}>{category.name}</option>)}</select></label>
+    <label>Kategorie<select name="category_id" value={categoryId} required
+      onChange={change => {
+        setCategoryId(change.target.value);
+        setError('');
+      }}>
+      <option value="" disabled>Kategorie auswählen</option>
+      {categories.map(category => <option value={category.id} key={category.id}>{category.name}</option>)}
+    </select></label>
+    {league && <label>Mannschaft<select name="team_id" value={teamId} required
+      onChange={change => setTeamId(change.target.value)}>
+      <option value="">Mannschaft auswählen</option>
+      {teams.map(team => <option value={team.id} key={team.id}>{team.name}</option>)}
+    </select></label>}
+    {league && !teams.length && <p className="muted hint">Für dein Konto ist derzeit keine Mannschaft für Ligaspiele verfügbar.</p>}
     <div className="columns">
       <label>Von-Datum<input name="event_date" type="date" value={startDate} required
         onChange={change => {
@@ -231,7 +246,7 @@ function EventForm({ event, day, categories, onSave, onCancel, pending }) {
     {error && <p className="error" role="alert">{error}</p>}
     <label>Ort<input name="location" defaultValue={event?.location} maxLength={240} /></label>
     <label>Beschreibung<textarea name="description" rows={4} defaultValue={event?.description} maxLength={10000} /></label>
-    <div className="buttons"><button className="primary" disabled={pending || !categories.length}>Termin speichern</button>
+    <div className="buttons"><button className="primary" disabled={pending || !categories.length || (league && !teams.some(team => team.id === teamId))}>Termin speichern</button>
       <button type="button" onClick={onCancel}>Abbrechen</button></div>
   </form>;
 }
@@ -343,11 +358,11 @@ function Extras({ content, account, pending, perform, reload, event, date }) {
   </section>;
 }
 
-function Detail({ detail, account, pending, perform, reload, edit, goBack }) {
+function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit, goBack }) {
   const [comment, setComment] = useState(null);
   const { event, comments, attendees, names } = detail;
   const admin = account.role !== 'member';
-  const mayEdit = admin || event.created_by === account.member_id;
+  const mayEdit = admin || mayEditLeague;
   const answer = attendees.find(person => person.member_id === account.member_id)?.response;
   return <>
     <button className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
@@ -360,7 +375,7 @@ function Detail({ detail, account, pending, perform, reload, edit, goBack }) {
       {event.description && <p className="prose">{event.description}</p>}
       <div className="buttons"><button onClick={() => download(event)}>Als .ics speichern</button>
         {mayEdit && <button onClick={() => edit(event)}>Termin bearbeiten</button>}
-        {mayEdit && <button disabled={pending} className="danger" onClick={() => {
+        {admin && <button disabled={pending} className="danger" onClick={() => {
           if (confirm('Diesen Termin endgültig löschen?')) perform('event-delete', { id: event.id }, goBack);
         }}>Termin löschen</button>}</div>
     </section>
@@ -411,6 +426,7 @@ export function ClubApp() {
   const [start, end] = period(selected, mode);
   const [events, setEvents] = useState([]);
   const [categories, setCategories] = useState([]);
+  const [teams, setTeams] = useState([]);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -454,6 +470,7 @@ export function ClubApp() {
     if (!member || !privacy) return;
     let active = true;
     api('categories').then(data => { if (active) setCategories(data); }).catch(problem => { if (active) handleError(problem); });
+    api('event-team-options').then(data => { if (active) setTeams(data); }).catch(problem => { if (active) handleError(problem); });
     return () => { active = false; };
   }, [member, privacy, revision]);
 
@@ -504,11 +521,15 @@ export function ClubApp() {
 
   const nav = ['Kalender', 'Termine', ...(account && account.role !== 'member' ? ['Verwaltung'] : [])];
   const admin = account && account.role !== 'member';
+  const eventCategories = admin ? categories : categories.filter(category => category.captain_editable);
+  const canCreate = admin || (teams.length > 0 && eventCategories.length > 0);
+  const mayEditLeague = Boolean(detail && teams.some(team => team.id === detail.event.team_id) &&
+    categories.some(category => category.id === detail.event.category_id && category.captain_editable));
   return <>
     <a className="skip" href="#main">Zum Inhalt</a>
     <header><div className="header-inner"><Brand settings={settings} />
       {account && <button className="sign-out" disabled={pending} onClick={() => perform('logout', {}, () => {
-        back(); setAccount(null); setEvents([]); setDaily(null); setTab('Kalender');
+        back(); setAccount(null); setEvents([]); setDaily(null); setTeams([]); setTab('Kalender');
       })}>Abmelden</button>}</div></header>
     <main id="main" ref={mainRef} tabIndex={-1}>
       {error && <p className="error" role="alert">{error}</p>}
@@ -519,19 +540,21 @@ export function ClubApp() {
             onClick={() => perform('privacy', {}, updateAccount)}>Ich habe den Datenschutzhinweis zur Kenntnis genommen</button></section> :
         <>
           {form ? <section className="panel"><h1>{form.id ? 'Termin bearbeiten' : 'Termin erstellen'}</h1>
-            <EventForm event={form.id ? form : null} day={selected} categories={categories} pending={pending}
+            <EventForm event={form.id ? form : null} day={selected} categories={eventCategories} teams={teams} pending={pending}
               onCancel={() => setForm(null)} onSave={values => perform('event-save', values, async () => {
                 setSelected(values.event_date); setRevision(value => value + 1); setForm(null);
                 if (values.id) await openEvent(values.id);
               })} /></section> :
-          detail ? <Detail key={detail.event.id} detail={detail} account={account} pending={pending} perform={perform}
+          detail ? <Detail key={detail.event.id} detail={detail} account={account} mayEditLeague={mayEditLeague} pending={pending} perform={perform}
             reload={() => openEvent(detail.event.id)} edit={setForm} goBack={back} /> :
           tab === 'Verwaltung' && admin ? <Administration account={account} settings={settings} categories={categories}
             busy={pending} perform={perform} api={api} newEvent={() => setForm({})} reload={async () => {
               setSettings(await api('settings')); setRevision(value => value + 1);
             }} /> :
           <>
-            <div className="top-actions"><button className="primary" onClick={() => { setError(''); setForm({}); }}>+ Termin erstellen</button><Install /></div>
+            <div className="top-actions">{canCreate && <button className="primary" onClick={() => {
+              setError(''); setForm({});
+            }}>{admin ? '+ Termin erstellen' : '+ Ligaspiel erstellen'}</button>}<Install /></div>
             {loading && <p className="muted" role="status">Termine werden geladen …</p>}
             <Calendar selected={selected} setSelected={setSelected} mode={mode} setMode={setMode} events={events}
               categories={categories} openEvent={openEvent} tab={tab} />
