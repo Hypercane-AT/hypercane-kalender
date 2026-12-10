@@ -92,3 +92,35 @@ nav button { flex: 1 1 0; max-width: 15rem; min-width: 0; padding-inline: .3rem;
 .skip { position: absolute; top: .5rem; left: .5rem; z-index: 10; background: white; padding: .7rem; transform: translateY(-160%); }
 .skip:focus { transform: none; }
 @media (min-width: 45rem) { .month-grid button { min-height: 64px; } }
+/* Kompakte Kalender-Navigation am Smartphone */
+@media (max-width: 44.99rem) {
+  .panel.calendar {
+    padding: 0.75rem;
+  }
+
+  .calendar > h1 {
+    margin-bottom: 0.4rem;
+  }
+
+  .calendar .segmented {
+    margin: 0 0 0.4rem;
+  }
+
+  .calendar .toolbar {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) 48px auto;
+    gap: 0.25rem;
+    margin-bottom: 0.4rem;
+  }
+
+  .calendar .toolbar h2 {
+    min-width: 0;
+    font-size: 1.05rem;
+    line-height: 1.2;
+  }
+
+  .calendar .toolbar button {
+    min-height: 48px;
+    padding-inline: 0.45rem;
+  }
+}
