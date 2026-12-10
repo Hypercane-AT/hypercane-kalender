@@ -247,29 +247,46 @@ function download(event) {
 
 function PollForm({ poll, pending, submit, cancel }) {
   const existing = poll ? [...poll.poll_options].sort((a, b) => a.position - b.position) : [];
-  const [options, setOptions] = useState(poll ? existing.map(item => item.label) : ['', '']);
+  const legacy = Boolean(poll && (poll.multiple_choice || existing.length !== 2));
+  const hasVotes = poll?.totals.some(option => Number(option.votes) > 0) ?? false;
+  const [options, setOptions] = useState(() => poll
+    ? existing.map(item => item.label)
+    : ['Ich bin dabei', 'Ich bin nicht dabei']);
   const [error, setError] = useState('');
+
   return <form onSubmit={event => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
+    const labels = options.map(option => option.trim());
+    if (labels.some(label => !label) || new Set(labels.map(label => label.toLowerCase())).size !== labels.length) {
+      setError('Bitte gib für jede Antwort einen eigenen Text ein.');
+      return;
+    }
     try {
       const closes = viennaInstant(data.get('closes'));
       setError('');
-      submit({ id: poll?.id, question: data.get('question'), multiple: data.get('multiple') === 'on', closes, options });
+      submit({
+        id: poll?.id,
+        question: data.get('question'),
+        multiple: legacy && poll.multiple_choice,
+        closes,
+        options: labels,
+      });
     } catch (issue) { setError(issue.message); }
   }}>
     <label>Frage<input name="question" defaultValue={poll?.question} maxLength={500} required /></label>
-    {options.map((option, index) => <label key={index}>Antwort {index + 1}<input required maxLength={240}
-      value={option} onChange={event => setOptions(options.map((other, idx) => idx === index ? event.target.value : other))} /></label>)}
-    <div className="buttons">
-      <button type="button" disabled={options.length >= 6} onClick={() => setOptions([...options, ''])}>Antwort hinzufügen</button>
-      <button type="button" disabled={options.length <= 2} onClick={() => setOptions(options.slice(0, -1))}>Letzte Antwort entfernen</button>
-    </div>
-    <label className="check"><input type="checkbox" name="multiple" defaultChecked={poll?.multiple_choice} />Mehrere Antworten erlauben</label>
+    {options.map((option, index) => <label key={index}>Antwort {index + 1}
+      <input required maxLength={240} value={option} readOnly={legacy || hasVotes}
+        onChange={event => setOptions(previous => previous.map((other, idx) =>
+          idx === index ? event.target.value : other))} />
+    </label>)}
+    {legacy ? <p className="muted hint">Diese bestehende Umfrage behält ihre bisherigen Antworten und ihren Auswahlmodus.</p>
+      : hasVotes && <p className="muted hint">Es wurde bereits abgestimmt. Die Antworttexte bleiben daher fest.</p>}
     <label>Ablaufdatum und Uhrzeit (Wien)<input name="closes" type="datetime-local"
       defaultValue={poll ? localDateTime(poll.closes_at) : shiftDay(today(), 1) + 'T20:00'} required /></label>
     {error && <p role="alert" className="error">{error}</p>}
-    <div className="buttons"><button className="primary" disabled={pending}>Umfrage speichern</button><button type="button" onClick={cancel}>Abbrechen</button></div>
+    <div className="buttons"><button className="primary" disabled={pending}>Umfrage speichern</button>
+      <button type="button" onClick={cancel}>Abbrechen</button></div>
   </form>;
 }
 
