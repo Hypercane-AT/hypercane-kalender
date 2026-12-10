@@ -104,7 +104,8 @@ async function readEvents(client, start, end) {
   if (!day(start) || !day(end) || high <= low || high - low > 367 * 86400000) return badInput();
   const events = [];
   for (let offset = 0; ; offset += 400) {
-    const page = checked(await client.from('events').select('*').gte('event_date', start).lt('event_date', end)
+    const page = checked(await client.from('events').select('*').lt('event_date', end)
+      .gt('ends_at', start + ' 00:00:00 Europe/Vienna')
       .order('event_date').order('start_time').order('id').range(offset, offset + 399));
     events.push(...page);
     if (page.length < 400) break;
