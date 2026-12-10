@@ -358,12 +358,74 @@ function Extras({ content, account, pending, perform, reload, event, date }) {
   </section>;
 }
 
+function ParticipationList({ labels, attendees, names }) {
+  return <ul className="participants">{Object.entries(labels).map(([key, label]) => {
+    const group = attendees.filter(person => person.response === key);
+    return <li key={key}><strong>{label} ({group.length})</strong>
+      {group.length > 0 && <div>{group.map(person => names[person.member_id] || 'Vereinsmitglied').join(', ')}</div>}
+    </li>;
+  })}</ul>;
+}
+
+function LeagueParticipation({ league, event, account, admin, pending, attendees, names, perform, reload }) {
+  const [now, setNow] = useState(Date.now);
+  const [editing, setEditing] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const open = now < Date.parse(league.closesAt);
+  const answer = attendees.find(person => person.member_id === account.member_id)?.response;
+  const labels = { going: league.yes, declined: league.no };
+  const displayLabels = attendees.some(person => person.response === 'maybe')
+    ? { ...labels, maybe: rsvp.maybe } : labels;
+
+  return <section className="panel">
+    <h2>Teilnahme am Ligaspiel</h2>
+    {league.teamName && <p><strong>Mannschaft</strong> {league.teamName}</p>}
+    <p>{open ? 'Antwort möglich bis ' : 'Teilnahmefrist beendet am '}{displayInstant(league.closesAt)}</p>
+    {open && league.mayRespond && <div className="buttons">
+      {Object.entries(labels).map(([key, label]) => <button key={key} type="button"
+        aria-pressed={answer === key} disabled={pending}
+        onClick={() => perform('rsvp', { id: event.id, value: key }, reload)}>{label}</button>)}
+    </div>}
+    {open && !league.mayRespond && <p className="muted">Antworten können die Mitglieder der zugeordneten Mannschaft.</p>}
+    {answer && <p className="muted">Deine Auswahl: {displayLabels[answer]}</p>}
+    <ParticipationList labels={displayLabels} attendees={attendees} names={names} />
+    {admin && open && <div className="subpanel">
+      {editing ? <form onSubmit={submit => {
+        submit.preventDefault();
+        const data = new FormData(submit.currentTarget);
+        try {
+          const closesAt = data.get('closes') ? viennaInstant(data.get('closes')) : null;
+          setError('');
+          perform('league-rsvp-settings', { id: event.id, yes: data.get('yes'), no: data.get('no'), closesAt }, async () => {
+            setEditing(false);
+            await reload();
+          });
+        } catch (problem) { setError(problem.message); }
+      }}>
+        <label>Text für Zusage<input name="yes" defaultValue={league.yes} maxLength={80} required /></label>
+        <label>Text für Absage<input name="no" defaultValue={league.no} maxLength={80} required /></label>
+        <label>Frühere Teilnahmefrist (Wien)<input name="closes" type="datetime-local"
+          defaultValue={event.league_rsvp_deadline ? localDateTime(event.league_rsvp_deadline) : ''}
+          max={localDateTime(event.starts_at)} /></label>
+        <p className="muted hint">Lass das Feld leer, wenn die Frist bis zum Spielbeginn laufen soll.</p>
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="buttons"><button className="primary" disabled={pending}>Teilnahmeoptionen speichern</button>
+          <button type="button" disabled={pending} onClick={() => { setEditing(false); setError(''); }}>Abbrechen</button></div>
+      </form> : <button type="button" disabled={pending} onClick={() => setEditing(true)}>Teilnahmeoptionen bearbeiten</button>}
+    </div>}
+  </section>;
+}
+
 function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit, goBack }) {
   const [comment, setComment] = useState(null);
-  const { event, comments, attendees, names } = detail;
+  const { event, comments, attendees, names, leagueParticipation } = detail;
   const admin = account.role !== 'member';
   const mayEdit = admin || mayEditLeague;
-  const answer = attendees.find(person => person.member_id === account.member_id)?.response;
   return <>
     <button className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
     <section className="panel">
@@ -379,28 +441,25 @@ function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit
           if (confirm('Diesen Termin endgültig löschen?')) perform('event-delete', { id: event.id }, goBack);
         }}>Termin löschen</button>}</div>
     </section>
-    <section className="panel"><h2>Teilnahme</h2>
-      <div className="buttons">{Object.entries(rsvp).map(([key, name]) => <button key={key} type="button"
-        aria-pressed={answer === key} disabled={pending} onClick={() => perform('rsvp', { id: event.id, value: key }, reload)}>{name}</button>)}</div>
-      <ul className="participants">{Object.entries(rsvp).map(([key, name]) => {
-        const group = attendees.filter(person => person.response === key);
-        return <li key={key}><strong>{name} ({group.length})</strong>
-          {group.length > 0 && <div>{group.map(person => names[person.member_id] || 'Vereinsmitglied').join(', ')}</div>}</li>;
-      })}</ul>
-    </section>
+    {leagueParticipation
+      ? <LeagueParticipation league={leagueParticipation} event={event} account={account} admin={admin}
+        pending={pending} attendees={attendees} names={names} perform={perform} reload={reload} />
+      : attendees.length > 0 && <section className="panel"><h2>Bisherige Teilnahme</h2>
+        <ParticipationList labels={rsvp} attendees={attendees} names={names} />
+      </section>}
     <section className="panel"><h2>Kommentare</h2>
       {comments.length === 0 && <p className="muted">Es gibt noch keine Kommentare.</p>}
       {comments.map(item => <article className="subpanel" key={item.id}>
         <strong>{names[item.created_by] || 'Vereinsmitglied'}</strong>
         <p className="prose">{item.body}</p>
-        {(admin || item.created_by === account.member_id) && <div className="buttons">
+        {admin && <div className="buttons">
           <button onClick={() => setComment(item)}>Bearbeiten</button>
           <button className="danger" disabled={pending} onClick={() => {
             if (confirm('Kommentar endgültig löschen?')) perform('comment-delete', { id: item.id }, reload);
           }}>Löschen</button>
         </div>}
       </article>)}
-      <form key={comment?.id || 'new'} onSubmit={submit => {
+      {admin && <form key={comment?.id || 'new'} onSubmit={submit => {
         submit.preventDefault();
         const form = submit.currentTarget;
         const text = new FormData(form).get('text');
@@ -411,7 +470,7 @@ function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit
         <label>{comment ? 'Kommentar bearbeiten' : 'Neuer Kommentar'}<textarea name="text" defaultValue={comment?.body} rows={3} maxLength={4000} required /></label>
         <div className="buttons"><button disabled={pending} className="primary">Kommentar speichern</button>
           {comment && <button type="button" onClick={() => setComment(null)}>Abbrechen</button>}</div>
-      </form>
+      </form>}
     </section>
     <Extras content={detail} account={account} pending={pending} perform={perform} reload={reload} event={event.id} />
   </>;
