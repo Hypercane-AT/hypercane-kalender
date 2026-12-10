@@ -99,12 +99,34 @@ function Login({ settings, onLogin }) {
   </section>;
 }
 
+function eventLastCalendarDay(event) {
+  const endDate = eventEndDate(event);
+  return endDate > event.event_date && /^00:00(?::00(?:\.0+)?)?$/.test(event.end_time)
+    ? shiftDay(endDate, -1) : endDate;
+}
+
+function CalendarMarkers({ items, categoriesById }) {
+  if (!items.length) return null;
+  const extra = items.length - 3;
+  return <span aria-hidden="true" style={{
+    display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 2, minHeight: 12, marginTop: 2,
+  }}>
+    {items.slice(0, 3).map(event => <span key={event.id} style={{
+      width: extra > 0 ? 4 : 7, height: 5, borderRadius: 2,
+      backgroundColor: categoriesById.get(event.category_id)?.color || '#46596b',
+      border: '1px solid rgba(22, 40, 58, 0.45)',
+    }} />)}
+    {extra > 0 && <span style={{ fontSize: '0.625rem', lineHeight: 1 }}>+{extra > 99 ? '99' : extra}</span>}
+  </span>;
+}
+
 function Calendar({ selected, setSelected, mode, setMode, events, categories, openEvent, tab }) {
   const current = today();
   const [start, end] = period(selected, mode);
   const annualHolidays = { ...holidays(Number(start.slice(0, 4))), ...holidays(Number(end.slice(0, 4))) };
-  const perDay = new Map();
-  for (const event of events) perDay.set(event.event_date, (perDay.get(event.event_date) || 0) + 1);
+  const categoriesById = new Map(categories.map(category => [category.id, category]));
+  const lastDays = new Map(events.map(event => [event.id, eventLastCalendarDay(event)]));
+  const eventsOn = day => events.filter(event => event.event_date <= day && lastDays.get(event.id) >= day);
   function step(direction) {
     if (mode === 'Tag' || mode === 'Woche') setSelected(shiftDay(selected, direction * (mode === 'Woche' ? 7 : 1)));
     else setSelected(shiftMonth(selected, direction * (mode === 'Jahr' ? 12 : 1)));
@@ -114,7 +136,7 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
   const gridStart = mode === 'Monat' ? period(start, 'Woche')[0] : start;
   const gridDays = mode === 'Monat' ? Array.from({ length: 42 }, (_, index) => shiftDay(gridStart, index)) :
     mode === 'Woche' ? Array.from({ length: 7 }, (_, index) => shiftDay(start, index)) : [];
-  const visibleEvents = tab === 'Termine' ? events : events.filter(event => event.event_date === selected);
+  const visibleEvents = tab === 'Termine' ? events : eventsOn(selected);
   const canStepBack = Number(selected.slice(0, 4)) > 1 || selected > '0001-01-07';
   const canStepForward = Number(selected.slice(0, 4)) < 9998;
   return <>
@@ -129,18 +151,23 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
       </div>
       {tab === 'Kalender' && gridDays.length > 0 && <div className="month-grid">
         {['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'].map(weekday => <div className="weekday" key={weekday}>{weekday}</div>)}
-        {gridDays.map(day => <button type="button" key={day}
+        {gridDays.map(day => {
+          const items = day < start || day >= end ? [] : eventsOn(day);
+          return <button type="button" key={day}
           className={annualHolidays[day] ? 'holiday' : ''}
           data-outside={day < start || day >= end}
           aria-pressed={day === selected} aria-current={day === current ? 'date' : undefined}
-          aria-label={[displayDay(day), annualHolidays[day], perDay.has(day) && perDay.get(day) + ' Termine'].filter(Boolean).join(', ')}
+          aria-label={[displayDay(day), annualHolidays[day], items.length > 0 && (items.length === 1 ? '1 Termin' : items.length + ' Termine')].filter(Boolean).join(', ')}
           onClick={() => setSelected(day)}>
-          <span>{Number(day.slice(-2))}</span>{perDay.has(day) && <small aria-hidden="true">{perDay.get(day)}</small>}
-        </button>)}
+          <span>{Number(day.slice(-2))}</span>
+          <CalendarMarkers items={items} categoriesById={categoriesById} />
+        </button>;
+        })}
       </div>}
       {tab === 'Kalender' && mode === 'Jahr' && <div className="year-grid">{Array.from({ length: 12 }, (_, index) => {
         const month = shiftMonth(start, index);
-        const amount = events.filter(event => event.event_date.startsWith(month.slice(0, 7))).length;
+        const nextMonth = shiftMonth(month, 1);
+        const amount = events.filter(event => event.event_date < nextMonth && lastDays.get(event.id) >= month).length;
         return <button key={month} onClick={() => { setSelected(month); setMode('Monat'); }}>{displayMonth(month)} <small>{amount}</small></button>;
       })}</div>}
       {tab === 'Kalender' && annualHolidays[selected] && <p className="holiday-name">{annualHolidays[selected]}</p>}
@@ -153,9 +180,11 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
       <h2>{tab === 'Termine' ? 'Termine im Zeitraum' : displayDay(selected)}</h2>
       {!visibleEvents.length && <p className="muted">Für diese Auswahl sind keine Termine eingetragen.</p>}
       <ul className="event-list">{visibleEvents.map(event => {
-        const category = categories.find(item => item.id === event.category_id);
+        const category = categoriesById.get(event.category_id);
+        const endDate = eventEndDate(event);
         return <li key={event.id}><button className="event-card" onClick={() => openEvent(event.id)}>
-          <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr{event.location ? ' · ' + event.location : ''}</span></span>
+          <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr{endDate !== event.event_date
+            ? ' bis ' + numericDay(endDate) + ' · ' + event.end_time.slice(0, 5) + ' Uhr' : ''}{event.location ? ' · ' + event.location : ''}</span></span>
           {category && <span className="category"><span className="dot" style={{ background: category.color }} />{category.name}</span>}
         </button></li>;
       })}</ul>
