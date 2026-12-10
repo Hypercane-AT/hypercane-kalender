@@ -258,9 +258,15 @@ async function mutate(client, auth, action, body) {
     if ((body.id && !uuid(body.id)) || !text(body.title, 160, true) || !uuid(body.category_id) ||
       !day(body.event_date) || !time(body.start_time) || !time(body.end_time) ||
       !text(body.location, 240) || !text(body.description, 10000)) return badInput();
+
+    if (body.end_date !== undefined &&
+      (!day(body.end_date) || body.end_date < body.event_date)) {
+      return response({ error: 'Das Enddatum muss am oder nach dem Startdatum liegen.' }, 400);
+    }
     const values = {
       title: body.title.trim(), category_id: body.category_id, event_date: body.event_date,
       start_time: body.start_time, end_time: body.end_time, location: body.location.trim(), description: body.description,
+      ...(body.end_date !== undefined ? { end_date: body.end_date } : {}),
     };
     const operation = body.id ? client.from('events').update(values).eq('id', body.id) : client.from('events').insert(values);
     const record = checked(await operation.select('id').maybeSingle());
