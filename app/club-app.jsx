@@ -128,7 +128,33 @@ function CalendarMarkers({ items, categoriesById }) {
   </span>;
 }
 
-function Calendar({ selected, setSelected, mode, setMode, events, categories, openEvent, tab }) {
+function CalendarPoll({ poll, pending, vote }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (poll.isClosed) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [poll.isClosed]);
+
+  const closed = poll.isClosed || Date.parse(poll.closesAt) <= now;
+  const options = [...poll.options].sort((a, b) => a.order - b.order);
+
+  return <div className="subpanel">
+    <strong>{poll.question}</strong>
+    <p className="muted">{closed ? 'Abstimmung beendet' : 'Abstimmen bis ' + displayInstant(poll.closesAt)}</p>
+    {closed ? <ul className="participants">
+      {options.map(option => <li key={option.id}>{option.label} · {option.votes}
+        {option.selected ? ' (deine Stimme)' : ''}</li>)}
+    </ul> : <div className="buttons" role="group" aria-label="Antwort auswählen">
+      {options.map(option => <button key={option.id} type="button" aria-pressed={option.selected}
+        disabled={pending} onClick={() => {
+          if (!option.selected) vote(poll.id, option.id);
+        }}>{option.label} · {option.votes}</button>)}
+    </div>}
+  </div>;
+}
+
+function Calendar({ selected, setSelected, mode, setMode, events, categories, openEvent, tab, pending, vote }) {
   const current = today();
   const [start, end] = period(selected, mode);
   const annualHolidays = { ...holidays(Number(start.slice(0, 4))), ...holidays(Number(end.slice(0, 4))) };
@@ -194,7 +220,10 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
           <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr{endDate !== event.event_date
             ? ' bis ' + numericDay(endDate) + ' · ' + event.end_time.slice(0, 5) + ' Uhr' : ''}{event.location ? ' · ' + event.location : ''}</span></span>
           {category && <span className="category"><span className="dot" style={{ background: category.color }} />{category.name}</span>}
-        </button></li>;
+        </button>
+          {event.calendarPoll && <CalendarPoll key={event.calendarPoll.id} poll={event.calendarPoll}
+            pending={pending} vote={vote} />}
+        </li>;
       })}</ul>
     </section>
   </>;
@@ -313,7 +342,7 @@ function PollForm({ poll, pending, submit, cancel }) {
   </form>;
 }
 
-function Poll({ poll, admin, pending, perform, reload, edit }) {
+function Poll({ poll, admin, pending, perform, reload, edit, eventPoll }) {
   const [selected, setSelected] = useState(poll.selected);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -336,6 +365,11 @@ function Poll({ poll, admin, pending, perform, reload, edit }) {
         {poll.selected.length > 0 && <button type="button" disabled={pending} onClick={() => perform('vote', { id: poll.id, options: [] }, reload)}>Stimme zurückziehen</button>}</div>}
     </form>
     {admin && <div className="buttons">
+      {eventPoll && (poll.show_on_calendar || (!poll.multiple_choice && sorted.length === 2)) &&
+        <button type="button" disabled={pending} aria-pressed={Boolean(poll.show_on_calendar)}
+          onClick={() => perform('poll-calendar', { id: poll.id, enabled: !poll.show_on_calendar }, reload)}>
+          {poll.show_on_calendar ? 'Von der Startseite entfernen' : 'Auf der Startseite anzeigen'}
+        </button>}
       {!closed && <><button disabled={pending} onClick={() => edit(poll)}>Umfrage bearbeiten</button>
         <button disabled={pending} onClick={() => perform('poll-close', { id: poll.id }, reload)}>Umfrage schließen</button></>}
       <button className="danger" disabled={pending} onClick={() => {
@@ -358,7 +392,7 @@ function Extras({ content, account, pending, perform, reload, event, date }) {
         {file.extension === 'pdf' ? 'PDF laden · ' : 'Bild öffnen · '}{file.title}</a></li>;
     })}</ul>}
     {content.polls.map(poll => <Poll key={poll.id + ':' + poll.selected.join(',')} poll={poll} admin={admin} pending={pending}
-      perform={perform} reload={reload} edit={setEditing} />)}
+      perform={perform} reload={reload} edit={setEditing} eventPoll={Boolean(event)} />)}
     {admin && (editing ? <PollForm key={editing.id || 'new'} poll={editing.id ? editing : null} pending={pending}
       cancel={() => setEditing(null)} submit={values => perform('poll-save', { ...values, event, date }, async () => {
         setEditing(null); await reload();
@@ -503,6 +537,7 @@ export function ClubApp() {
   const [revision, setRevision] = useState(0);
   const mainRef = useRef(null);
   const detailRequest = useRef(0);
+  const previousEventRange = useRef(null);
 
   const updateAccount = async () => setAccount(await api('account'));
   function handleError(problem) {
@@ -545,7 +580,9 @@ export function ClubApp() {
     if (!member || !privacy) return;
     let active = true;
     setLoading(true);
-    setEvents([]);
+    const range = JSON.stringify([member, start, end]);
+    if (previousEventRange.current !== range) setEvents([]);
+    previousEventRange.current = range;
     api('events', undefined, { start, end }).then(data => { if (active) setEvents(data); })
       .catch(problem => { if (active) handleError(problem); }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -624,7 +661,10 @@ export function ClubApp() {
             }}>{admin ? '+ Termin erstellen' : '+ Ligaspiel erstellen'}</button>}<Install /></div>
             {loading && <p className="muted" role="status">Termine werden geladen …</p>}
             <Calendar selected={selected} setSelected={setSelected} mode={mode} setMode={setMode} events={events}
-              categories={categories} openEvent={openEvent} tab={tab} />
+              categories={categories} openEvent={openEvent} tab={tab} pending={pending || loading}
+              vote={(id, optionId) => perform('vote', { id, options: [optionId] }, () => {
+                setRevision(value => value + 1);
+              })} />
             {tab === 'Kalender' && daily && <Extras key={selected} content={daily} account={account} pending={pending}
               perform={perform} reload={() => setRevision(value => value + 1)} date={selected} />}
           </>}
