@@ -453,15 +453,134 @@ async function mutate(client, auth, action, body) {
   return badInput();
 }
 
-export async function POST(request, { params }) {
-  if (request.headers.get('origin') !== request.nextUrl.origin ||
-      !request.headers.get('content-type')?.startsWith('application/json')) return response({ error: 'Anfrage abgelehnt' }, 403);
+const posterMaxBytes = 600_000;
+const posterFormMaxBytes = posterMaxBytes + 8192;
+
+function isPosterWebp(bytes) {
+  if (bytes.length < 25 || bytes.toString('ascii', 0, 4) !== 'RIFF' ||
+      bytes.toString('ascii', 8, 12) !== 'WEBP' || bytes.readUInt32LE(4) !== bytes.length - 8) return false;
+
+  let offset = 12;
+  let frames = 0;
+  let canvas;
+  let frame;
+  while (offset + 8 <= bytes.length) {
+    const type = bytes.toString('ascii', offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    offset = start + size + size % 2;
+    if (offset > bytes.length) return false;
+
+    if (type === 'ANIM' || type === 'ANMF') return false;
+    if (type === 'VP8X') {
+      if (canvas || start !== 20 || size !== 10 || (bytes[start] & 2)) return false;
+      canvas = [1 + bytes.readUIntLE(start + 4, 3), 1 + bytes.readUIntLE(start + 7, 3)];
+    }
+    if (type === 'VP8 ') {
+      if (size <= 10 || (bytes[start] & 1) || bytes.readUIntBE(start + 3, 3) !== 0x9d012a) return false;
+      frames++;
+      frame = [bytes.readUInt16LE(start + 6) & 0x3fff, bytes.readUInt16LE(start + 8) & 0x3fff];
+    }
+    if (type === 'VP8L') {
+      if (size <= 5 || bytes[start] !== 0x2f || bytes[start + 4] >> 5 !== 0) return false;
+      const dimensions = bytes.readUInt32LE(start + 1);
+      frames++;
+      frame = [1 + (dimensions & 0x3fff), 1 + ((dimensions >>> 14) & 0x3fff)];
+    }
+  }
+
+  return offset === bytes.length && frames === 1 &&
+    frame.every((side, index) => side >= 1 && side <= 2000 && (!canvas || canvas[index] === side));
+}
+
+async function readPosterForm(request, contentType) {
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
   try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > posterFormMaxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+    return await new Response(Buffer.concat(chunks, size), {
+      headers: { 'Content-Type': contentType },
+    }).formData();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function uploadEventPoster(request, contentType) {
+  const token = request.cookies.get(cookieNames.access)?.value;
+  if (!token) return refused();
+  const client = userClient(token);
+  const auth = await profile(client);
+  if (!auth) return refused();
+  if (auth.role !== 'super_admin' || !auth.privacy_accepted_at) {
+    return response({ error: 'Nur der Hauptadmin darf Plakate hochladen.' }, 403);
+  }
+
+  const sizeError = () => response({ error: 'Das Plakat darf höchstens 600 KB groß sein.' }, 413);
+  if (Number(request.headers.get('content-length')) > posterFormMaxBytes) return sizeError();
+  let form;
+  try {
+    form = await readPosterForm(request, contentType);
+  } catch {
+    return badInput();
+  }
+  if (!form) return sizeError();
+  const title = form.get('title');
+  const eventId = form.get('event_id');
+  const file = form.get('file');
+  if (!uuid(eventId) || !text(title, 160, true) || !(file instanceof File) || !file.size) return badInput();
+  if (file.size > posterMaxBytes) return sizeError();
+  const bytes = Buffer.from(await file.arrayBuffer());
+  if (!isPosterWebp(bytes)) {
+    return response({ error: 'Das Plakat muss ein einzelnes WebP-Bild mit höchstens 2.000 Pixeln pro Seite sein.' }, 415);
+  }
+
+  const privileged = adminClient();
+  const bucket = privileged.storage.from('event-attachments');
+  const record = checked(await client.from('event_attachments')
+    .insert({ event_id: eventId, title: title.trim(), extension: 'webp' })
+    .select('id,object_path').single());
+  try {
+    checked(await bucket.upload(record.object_path, bytes, {
+      contentType: 'image/webp', cacheControl: '0', upsert: false,
+    }));
+  } catch (problem) {
+    const removed = await bucket.remove([record.object_path]);
+    if (!removed.error) {
+      checked(await privileged.from('event_attachments').delete()
+        .eq('id', record.id).eq('object_path', record.object_path));
+    }
+    throw problem;
+  }
+
+  return response({ id: record.id }, 201);
+}
+
+export async function POST(request, { params }) {
+  if (request.headers.get('origin') !== request.nextUrl.origin) return response({ error: 'Anfrage abgelehnt' }, 403);
+  try {
+    const { action } = await params;
+    const contentType = request.headers.get('content-type') || '';
+    if (action === 'poster-upload') {
+      if (!contentType.startsWith('multipart/form-data;')) return badInput();
+      return await uploadEventPoster(request, contentType);
+    }
+    if (!contentType.startsWith('application/json')) return response({ error: 'Anfrage abgelehnt' }, 403);
     const content = await request.text();
     if (content.length > 20000) return badInput();
     const body = JSON.parse(content);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return badInput();
-    const { action } = await params;
     if (action === 'login') {
       // Supabase and the mail API are capped by timeout. Keep public responses uniform.
       const fixedDelay = new Promise(resolve => setTimeout(resolve, 1200));
