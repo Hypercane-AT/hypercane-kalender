@@ -216,7 +216,7 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
       <ul className="event-list">{visibleEvents.map(event => {
         const category = categoriesById.get(event.category_id);
         const endDate = eventEndDate(event);
-        return <li key={event.id}><button className="event-card" onClick={() => openEvent(event.id)}>
+        return <li key={event.id}><button className="event-card" onClick={() => openEvent(event.id, event)}>
           <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr{endDate !== event.event_date
             ? ' bis ' + numericDay(endDate) + ' · ' + event.end_time.slice(0, 5) + ' Uhr' : ''}{event.location ? ' · ' + event.location : ''}</span></span>
           {category && <span className="category"><span className="dot" style={{ background: category.color }} />{category.name}</span>}
@@ -463,6 +463,17 @@ function LeagueParticipation({ league, event, account, admin, pending, attendees
   </section>;
 }
 
+function EventSummary({ event }) {
+  return <>
+      <h1>{event.title}</h1>
+      <p>{displayDay(event.event_date)} · {event.start_time.slice(0, 5)}{eventEndDate(event) === event.event_date
+        ? '–' + event.end_time.slice(0, 5) + ' Uhr'
+        : ' Uhr bis ' + numericDay(eventEndDate(event)) + ' · ' + event.end_time.slice(0, 5) + ' Uhr'}</p>
+      {event.location && <p><strong>Ort</strong> {event.location}</p>}
+      {event.description && <p className="prose">{event.description}</p>}
+  </>;
+}
+
 function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit, goBack }) {
   const [comment, setComment] = useState(null);
   const { event, comments, attendees, names, leagueParticipation } = detail;
@@ -471,13 +482,8 @@ function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit
   return <>
     <button className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
     <section className="panel">
-      <h1>{event.title}</h1>
-      <p>{displayDay(event.event_date)} · {event.start_time.slice(0, 5)}{eventEndDate(event) === event.event_date
-        ? '–' + event.end_time.slice(0, 5) + ' Uhr'
-        : ' Uhr bis ' + numericDay(eventEndDate(event)) + ' · ' + event.end_time.slice(0, 5) + ' Uhr'}</p>
-      {event.location && <p><strong>Ort</strong> {event.location}</p>}
-      {event.description && <p className="prose">{event.description}</p>}
-      <div className="buttons"><button onClick={() => download(event)}>Als .ics speichern</button>
+      <EventSummary event={event} />
+      <div className="buttons"><button onClick={() => download(event)}>Für meinen Kalender herunterladen</button>
         {mayEdit && <button onClick={() => edit(event)}>Termin bearbeiten</button>}
         {admin && <button disabled={pending} className="danger" onClick={() => {
           if (confirm('Diesen Termin endgültig löschen?')) perform('event-delete', { id: event.id }, goBack);
@@ -532,6 +538,7 @@ export function ClubApp() {
   const [pending, setPending] = useState(false);
   const [loading, setLoading] = useState(false);
   const [detail, setDetail] = useState(null);
+  const [openingEvent, setOpeningEvent] = useState(null);
   const [form, setForm] = useState(null);
   const [daily, setDaily] = useState(null);
   const [revision, setRevision] = useState(0);
@@ -542,7 +549,8 @@ export function ClubApp() {
   const updateAccount = async () => setAccount(await api('account'));
   function handleError(problem) {
     if (problem.status === 401) {
-      setAccount(null); setEvents([]); setDetail(null); setForm(null); setDaily(null);
+      detailRequest.current++;
+      setAccount(null); setEvents([]); setDetail(null); setOpeningEvent(null); setForm(null); setDaily(null);
     }
     setError(problem.message);
   }
@@ -599,19 +607,30 @@ export function ClubApp() {
 
   function back() {
     detailRequest.current++;
-    setDetail(null); setForm(null);
+    setDetail(null); setOpeningEvent(null); setForm(null);
     setRevision(value => value + 1);
     mainRef.current?.focus();
   }
 
-  async function openEvent(id) {
+  async function openEvent(id, preview) {
     const request = ++detailRequest.current;
+    if (preview) {
+      setError('');
+      setOpeningEvent(preview);
+      mainRef.current?.focus();
+    }
     try {
       const result = await api('detail', undefined, { id });
       if (request !== detailRequest.current) return;
-      setDetail(result); setForm(null);
-      mainRef.current?.focus();
-    } catch (problem) { if (request === detailRequest.current) handleError(problem); }
+      setDetail(result);
+      setOpeningEvent(null);
+      setForm(null);
+      if (!preview) mainRef.current?.focus();
+    } catch (problem) {
+      if (request !== detailRequest.current) return;
+      setOpeningEvent(null);
+      handleError(problem);
+    }
   }
 
   async function perform(action, data, then) {
@@ -649,6 +668,11 @@ export function ClubApp() {
                 setSelected(values.event_date); setRevision(value => value + 1); setForm(null);
                 if (values.id) await openEvent(values.id);
               })} /></section> :
+          openingEvent ? <>
+            <button type="button" className="back" onClick={back}>‹ Zurück zum Kalender</button>
+            <section className="panel"><EventSummary event={openingEvent} /></section>
+            <p className="muted" role="status">Termindetails werden geladen …</p>
+          </> :
           detail ? <Detail key={detail.event.id} detail={detail} account={account} mayEditLeague={mayEditLeague} pending={pending} perform={perform}
             reload={() => openEvent(detail.event.id)} edit={setForm} goBack={back} /> :
           tab === 'Verwaltung' && admin ? <Administration account={account} settings={settings} categories={categories}
