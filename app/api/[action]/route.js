@@ -110,14 +110,23 @@ async function readEvents(client, start, end) {
     events.push(...page);
     if (page.length < 400) break;
   }
-  const requests = [];
+  const pollRequests = [];
+  const leagueCountRequests = [];
   for (let offset = 0; offset < events.length; offset += 400) {
-    requests.push(client.rpc('calendar_polls', {
-      target_events: events.slice(offset, offset + 400).map(event => event.id),
+    const page = events.slice(offset, offset + 400);
+    pollRequests.push(client.rpc('calendar_polls', {
+      target_events: page.map(event => event.id),
     }));
+    const leagueIds = page.filter(event => event.team_id).map(event => event.id);
+    if (leagueIds.length) {
+      leagueCountRequests.push(client.rpc('league_calendar_counts', { target_events: leagueIds }));
+    }
   }
+  const [pollResults, leagueCountResults] = await Promise.all([
+    Promise.all(pollRequests), Promise.all(leagueCountRequests),
+  ]);
   const polls = new Map();
-  for (const result of await Promise.all(requests)) {
+  for (const result of pollResults) {
     for (const row of checked(result)) {
       if (!polls.has(row.event_id)) {
         polls.set(row.event_id, {
@@ -137,7 +146,17 @@ async function readEvents(client, start, end) {
       });
     }
   }
-  return response(events.map(event => ({ ...event, calendarPoll: polls.get(event.id) ?? null })));
+  const leagueCounts = new Map();
+  for (const result of leagueCountResults) {
+    for (const row of checked(result)) {
+      leagueCounts.set(row.event_id, { yes: row.yes_count, no: row.no_count });
+    }
+  }
+  return response(events.map(event => ({
+    ...event,
+    calendarPoll: polls.get(event.id) ?? null,
+    leagueCounts: leagueCounts.get(event.id) ?? null,
+  })));
 }
 
 async function eventDetail(client, auth, id) {
