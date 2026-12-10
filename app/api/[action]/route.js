@@ -110,7 +110,34 @@ async function readEvents(client, start, end) {
     events.push(...page);
     if (page.length < 400) break;
   }
-  return response(events);
+  const requests = [];
+  for (let offset = 0; offset < events.length; offset += 400) {
+    requests.push(client.rpc('calendar_polls', {
+      target_events: events.slice(offset, offset + 400).map(event => event.id),
+    }));
+  }
+  const polls = new Map();
+  for (const result of await Promise.all(requests)) {
+    for (const row of checked(result)) {
+      if (!polls.has(row.event_id)) {
+        polls.set(row.event_id, {
+          id: row.poll_id,
+          question: row.question,
+          closesAt: row.closes_at,
+          isClosed: row.is_closed,
+          options: [],
+        });
+      }
+      polls.get(row.event_id).options.push({
+        id: row.option_id,
+        label: row.label,
+        order: row.option_order,
+        votes: row.votes,
+        selected: row.selected,
+      });
+    }
+  }
+  return response(events.map(event => ({ ...event, calendarPoll: polls.get(event.id) ?? null })));
 }
 
 async function eventDetail(client, auth, id) {
@@ -388,6 +415,16 @@ async function mutate(client, auth, action, body) {
   if (action === 'comment-delete' && uuid(body.id)) {
     const row = checked(await client.from('event_comments').delete().eq('id', body.id).select('id').maybeSingle());
     return row ? neutral() : response({ error: 'Kommentar konnte nicht gelöscht werden.' }, 403);
+  }
+  if (action === 'poll-calendar') {
+    if (auth.role !== 'super_admin' && auth.role !== 'co_admin') {
+      return response({ error: 'Nur Haupt- und Nebenadmins dürfen die Startseiten-Umfrage ändern.' }, 403);
+    }
+    if (!uuid(body.id) || typeof body.enabled !== 'boolean') return badInput();
+    const result = await client.rpc('set_calendar_poll', { target_poll: body.id, enabled: body.enabled });
+    if (result.error?.code === 'P0001') return response({ error: result.error.message }, 400);
+    checked(result);
+    return neutral();
   }
   if (action === 'vote' && uuid(body.id) && Array.isArray(body.options) && body.options.length <= 6 && body.options.every(uuid)) {
     checked(await client.rpc('cast_votes', { poll_id: body.id, option_ids: body.options }));
