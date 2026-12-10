@@ -180,6 +180,9 @@ export async function GET(request, { params }) {
     if (action === 'account') return response(auth);
     if (!auth.privacy_accepted_at) return response({ error: 'Bitte bestätige zuerst den Datenschutzhinweis.' }, 403);
     const query = request.nextUrl.searchParams;
+    if (action === 'event-team-options') {
+      return response(checked(await client.from('teams').select('id,name').order('name').order('id')));
+    }
     if (action === 'teams') {
       if (auth.role !== 'super_admin') {
         return response({ error: 'Nur der Hauptadmin darf Mannschaften verwalten.' }, 403);
@@ -294,10 +297,23 @@ async function mutate(client, auth, action, body) {
       (!day(body.end_date) || body.end_date < body.event_date)) {
       return response({ error: 'Das Enddatum muss am oder nach dem Startdatum liegen.' }, 400);
     }
+    if (body.team_id !== undefined) {
+      if (body.team_id !== null && !uuid(body.team_id)) return badInput();
+      const category = checked(await client.from('categories').select('captain_editable')
+        .eq('id', body.category_id).maybeSingle());
+      if (!category) return response({ error: 'Diese Kategorie ist nicht verfügbar.' }, 400);
+      if (category.captain_editable && !body.team_id) {
+        return response({ error: 'Bitte wähle eine Mannschaft für das Ligaspiel.' }, 400);
+      }
+      if (!category.captain_editable && body.team_id) {
+        return response({ error: 'Eine Mannschaft kann nur einem Ligaspiel zugeordnet werden.' }, 400);
+      }
+    }
     const values = {
       title: body.title.trim(), category_id: body.category_id, event_date: body.event_date,
       start_time: body.start_time, end_time: body.end_time, location: body.location.trim(), description: body.description,
       ...(body.end_date !== undefined ? { end_date: body.end_date } : {}),
+      ...(body.team_id !== undefined ? { team_id: body.team_id } : {}),
     };
     const operation = body.id ? client.from('events').update(values).eq('id', body.id) : client.from('events').insert(values);
     const record = checked(await operation.select('id').maybeSingle());
