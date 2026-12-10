@@ -1,646 +1,953 @@
-import { NextResponse } from 'next/server';
-import { randomBytes } from 'node:crypto';
-import { adminClient, userClient, clientKey, cookieFlags, cookieNames, expire,
-  hmac, matchesCode, open, required, saveSession, seal, sessionId } from '../../../lib/server.mjs';
+'use client';
 
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Administration } from './admin';
+import { calendarFile, today, shiftDay, shiftMonth, period, holidays, displayDay, displayMonth,
+  numericDay, displayInstant, viennaInstant, localDateTime } from '../lib/calendar.mjs';
 
-const privateHeaders = { 'Cache-Control': 'private, no-store' };
-const response = (data, status = 200) => NextResponse.json(data, { status, headers: privateHeaders });
-const neutral = () => response({ ok: true });
-const refused = () => response({ error: 'Der Vereinszugang ist abgelaufen. Bitte melde dich erneut an.' }, 401);
-const badCode = () => response({ error: 'Der Code ist ungültig oder abgelaufen. Fordere bei Bedarf einen neuen Code an.' }, 400);
-const badInput = () => response({ error: 'Bitte kontrolliere die eingegebenen Daten.' }, 400);
-const fail = () => response({ error: 'Die Anfrage konnte gerade nicht verarbeitet werden. Bitte versuche es erneut.' }, 503);
-const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
-const day = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
-  Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
-const time = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
-const text = (value, limit, mandatory = false) => typeof value === 'string' && value.length <= limit &&
-  (!mandatory || value.trim().length > 0) && !value.includes('\0');
+let refreshing;
+const modes = ['Tag', 'Woche', 'Monat', 'Jahr'];
+const rsvp = { going: 'Ich komme', maybe: 'Vielleicht', declined: 'Komme nicht' };
+const initialSettings = { club_name: 'Hypercane Kalender' };
 
-function checked(result) {
-  if (result.error) throw result.error;
-  return result.data;
-}
-
-async function profile(client) {
-  return checked(await client.rpc('club_access_state')).at(0);
-}
-
-async function settings() {
-  const result = await userClient().from('club_settings').select('club_name,subtitle,privacy_notice,logo_url').single();
-  return checked(result);
-}
-
-async function requestCode(request, body) {
-  if (!text(body.email, 254, true) || !text(body.phone, 64, true)) return badInput();
-  const client = adminClient();
-  const match = checked(await client.rpc('check_login_pair', {
-    input_email: body.email, input_phone: body.phone, ip_key: clientKey(request),
-  })).at(0);
-  if (!match) return challengeResponse();
-  const link = checked(await client.auth.admin.generateLink({ type: 'magiclink', email: match.email }));
-  if (link.user?.id !== match.auth_user_id) return challengeResponse();
-  const { email_otp: code, hashed_token: token } = link.properties;
-  if (!/^\d{6,10}$/.test(code) || !token) throw new Error('Invalid Supabase OTP response');
-  const sent = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + required('RESEND_API_KEY'), 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      from: required('MAIL_FROM'), to: [match.email], subject: 'Dein Hypercane Anmeldecode',
-      text: 'Dein Anmeldecode für den Hypercane Kalender lautet: ' + code +
-        '\n\nGib den Code innerhalb von 10 Minuten in der App ein. Falls du keinen Code angefordert hast, kannst du diese Nachricht ignorieren.',
-    }),
-    signal: AbortSignal.timeout(10000),
+async function api(action, data, query, retry = true) {
+  const request = await fetch('/api/' + action + (query ? '?' + new URLSearchParams(query) : ''), {
+    ...(data instanceof FormData ? { method: 'POST', body: data } :
+      data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {}),
+    cache: 'no-store',
   });
-  if (!sent.ok) throw new Error('Email delivery failed');
-  return challengeResponse({
-    code, token, user: match.auth_user_id, revision: match.access_revision,
-    expires: Date.now() + 600000, nonce: randomBytes(24).toString('hex'),
-  });
-}
-
-function challengeResponse(payload = {}) {
-  const size = Buffer.byteLength(JSON.stringify({ ...payload, padding: '' }));
-  const boxed = { ...payload, padding: 'x'.repeat(Math.max(0, 900 - size)) };
-  const result = neutral();
-  result.cookies.set(cookieNames.challenge, seal(boxed), { ...cookieFlags, maxAge: 600 });
+  if (request.status === 401 && retry) {
+    refreshing ||= api('refresh', {}, null, false).finally(() => { refreshing = null; });
+    await refreshing;
+    return api(action, data, query, false);
+  }
+  const result = await request.json().catch(() => ({ error: 'Der Server konnte die Anfrage nicht beantworten.' }));
+  if (!request.ok) throw Object.assign(new Error(result.error), { status: request.status });
   return result;
 }
 
-async function verifyCode(request, body) {
-  const raw = request.cookies.get(cookieNames.challenge)?.value;
-  const challenge = open(raw);
-  if (!challenge || !text(body.code, 10, true)) return badCode();
-  const client = adminClient();
-  const allowed = checked(await client.rpc('allow_login_verification', {
-    ip_key: clientKey(request), challenge_key: hmac('verify', raw),
-  }));
-  if (!allowed || Date.now() >= challenge.expires || !matchesCode(body.code, challenge.code)) return badCode();
-  const verified = await userClient().auth.verifyOtp({ type: 'magiclink', token_hash: challenge.token });
-  const session = verified.data?.session;
-  if (verified.error || !session || session.user.id !== challenge.user) return badCode();
-  const approved = checked(await client.rpc('approve_club_session', {
-    target_user: session.user.id, target_session: sessionId(session.access_token), expected_revision: challenge.revision,
-  }));
-  if (!approved) return expire(badCode(), cookieNames.challenge);
-  return expire(saveSession(neutral(), session), cookieNames.challenge);
+function Brand({ settings }) {
+  return <div className="brand">
+    <img src="/header-logo.png" alt="DC Hypercane Logo" width="44" height="44" />
+    <div><strong>{settings.club_name}</strong>{settings.subtitle && <span>{settings.subtitle}</span>}</div>
+  </div>;
 }
 
-async function refresh(request) {
-  const refresh_token = request.cookies.get(cookieNames.refresh)?.value;
-  if (!refresh_token) return refused();
-  const { data, error } = await userClient().auth.refreshSession({ refresh_token });
-  if (error || !data.session) return refused();
-  if (!await profile(userClient(data.session.access_token))) return refused();
-  return saveSession(neutral(), data.session);
-}
-
-async function readEvents(client, start, end) {
-  const low = Date.parse(start);
-  const high = Date.parse(end);
-  if (!day(start) || !day(end) || high <= low || high - low > 367 * 86400000) return badInput();
-  const events = [];
-  for (let offset = 0; ; offset += 400) {
-    const page = checked(await client.from('events').select('*').lt('event_date', end)
-      .gt('ends_at', start + ' 00:00:00 Europe/Vienna')
-      .order('event_date').order('start_time').order('id').range(offset, offset + 399));
-    events.push(...page);
-    if (page.length < 400) break;
-  }
-  const pollRequests = [];
-  const leagueCountRequests = [];
-  for (let offset = 0; offset < events.length; offset += 400) {
-    const page = events.slice(offset, offset + 400);
-    pollRequests.push(client.rpc('calendar_polls', {
-      target_events: page.map(event => event.id),
-    }));
-    const leagueIds = page.filter(event => event.team_id).map(event => event.id);
-    if (leagueIds.length) {
-      leagueCountRequests.push(client.rpc('league_calendar_counts', { target_events: leagueIds }));
-    }
-  }
-  const [pollResults, leagueCountResults] = await Promise.all([
-    Promise.all(pollRequests), Promise.all(leagueCountRequests),
-  ]);
-  const polls = new Map();
-  for (const result of pollResults) {
-    for (const row of checked(result)) {
-      if (!polls.has(row.event_id)) {
-        polls.set(row.event_id, {
-          id: row.poll_id,
-          question: row.question,
-          closesAt: row.closes_at,
-          isClosed: row.is_closed,
-          options: [],
-        });
-      }
-      polls.get(row.event_id).options.push({
-        id: row.option_id,
-        label: row.label,
-        order: row.option_order,
-        votes: row.votes,
-        selected: row.selected,
-      });
-    }
-  }
-  const leagueCounts = new Map();
-  for (const result of leagueCountResults) {
-    for (const row of checked(result)) {
-      leagueCounts.set(row.event_id, { yes: row.yes_count, no: row.no_count });
-    }
-  }
-  return response(events.map(event => ({
-    ...event,
-    calendarPoll: polls.get(event.id) ?? null,
-    leagueCounts: leagueCounts.get(event.id) ?? null,
-  })));
-}
-
-async function eventDetail(client, auth, id) {
-  const users = await client.from('member_public_profiles').select('id,name').limit(1000);
-  const results = await Promise.all([
-    client.from('events').select('*').eq('id', id).maybeSingle(),
-    client.from('event_comments').select('*').eq('event_id', id).order('created_at'),
-    client.from('event_rsvps').select('member_id,response').eq('event_id', id),
-  ]);
-  const [event, comments, attendees] = results.map(checked);
-  if (!event) return response({ error: 'Dieser Termin ist nicht mehr verfügbar.' }, 404);
-  const names = Object.fromEntries(checked(users).map(user => [user.id, user.name]));
-  const [content, leagueParticipation] = await Promise.all([
-    dayContent(client, auth, 'event_id', id),
-    readLeagueParticipation(client, auth, event),
-  ]);
-  return response({ event, comments, attendees, names, leagueParticipation, ...content });
-}
-
-async function readLeagueParticipation(client, auth, event) {
-  if (!event.team_id) return null;
-  const [category, team, player] = (await Promise.all([
-    client.from('categories').select('captain_editable').eq('id', event.category_id).maybeSingle(),
-    client.from('teams').select('name,captain_id,deputy_captain_id').eq('id', event.team_id).maybeSingle(),
-    client.from('team_members').select('member_id').eq('team_id', event.team_id)
-      .eq('member_id', auth.member_id).maybeSingle(),
-  ])).map(checked);
-  if (!category?.captain_editable) return null;
-
-  const start = Date.parse(event.starts_at);
-  const end = event.league_rsvp_deadline ? Math.min(start, Date.parse(event.league_rsvp_deadline)) : start;
-  return {
-    teamName: team?.name ?? null,
-    closesAt: new Date(end).toISOString(),
-    yes: event.league_rsvp_yes,
-    no: event.league_rsvp_no,
-    mayRespond: Boolean(player || team?.captain_id === auth.member_id || team?.deputy_captain_id === auth.member_id),
-  };
-}
-
-async function dayContent(client, auth, key, value) {
-  const [polls, files] = (await Promise.all([
-    client.from('polls').select('*,poll_options(id,label,position)').eq(key, value).order('created_at'),
-    client.from('event_attachments').select('id,title,extension').eq(key, value).order('created_at'),
-  ])).map(checked);
-  const votes = polls.length ? checked(await client.from('poll_votes').select('poll_id,option_id')
-    .eq('member_id', auth.member_id).in('poll_id', polls.map(poll => poll.id))) : [];
-  const listed = await Promise.all(polls.map(async poll => ({
-    ...poll, totals: checked(await client.rpc('poll_results', { requested_poll: poll.id })),
-    selected: votes.filter(vote => vote.poll_id === poll.id).map(vote => vote.option_id),
-  })));
-  return { polls: listed, files };
-}
-
-async function asset(client, action, id) {
-  let bucket;
-  let path;
-  let extension;
-  if (action === 'logo') {
-    const club = await settings();
-    path = club.logo_url;
-    if (!path || !/^logo\.(?:png|jpeg|webp)$/.test(path)) return new Response(null, { status: 404 });
-    bucket = 'club-assets';
-    extension = path.split('.').at(-1);
-  } else {
-    const file = checked(await client.from('event_attachments').select('object_path,extension').eq('id', id).maybeSingle());
-    if (!file) return new Response(null, { status: 404, headers: privateHeaders });
-    bucket = 'event-attachments';
-    path = file.object_path;
-    extension = file.extension;
-  }
-  const { data, error } = await adminClient().storage.from(bucket).download(path, {}, { cache: 'no-store' });
-  if (error || !data) return new Response(null, { status: 404, headers: privateHeaders });
-  return new Response(data.stream(), { headers: {
-    ...privateHeaders, 'Content-Type': extension === 'pdf' ? 'application/pdf' : 'image/' + extension,
-    'X-Content-Type-Options': 'nosniff',
-    ...(extension === 'pdf' ? { 'Content-Disposition': 'attachment; filename="Vereinsplakat.pdf"' } : {}),
-  } });
-}
-
-export async function GET(request, { params }) {
-  try {
-    const { action } = await params;
-    if (action === 'settings') return response(await settings());
-    if (action === 'logo') return await asset(null, action);
-    const token = request.cookies.get(cookieNames.access)?.value;
-    if (!token) return refused();
-    const client = userClient(token);
-    const auth = await profile(client);
-    if (!auth) return refused();
-    if (action === 'account') return response(auth);
-    if (!auth.privacy_accepted_at) return response({ error: 'Bitte bestätige zuerst den Datenschutzhinweis.' }, 403);
-    const query = request.nextUrl.searchParams;
-    if (action === 'event-team-options') {
-      return response(checked(await client.from('teams').select('id,name').order('name').order('id')));
-    }
-    if (action === 'teams') {
-      if (auth.role !== 'super_admin') {
-        return response({ error: 'Nur der Hauptadmin darf Mannschaften verwalten.' }, 403);
-      }
-      return response(checked(await client.from('teams')
-        .select('id,name,captain_id,deputy_captain_id,team_members(member_id)')
-        .order('name').order('id')));
-    }
-    if (action === 'members' && auth.role === 'super_admin') {
-      return response(checked(await client.from('members').select('id,name,email,phone,role,status').order('name')));
-    }
-    if (action === 'categories') return response(checked(await client.from('categories').select('*').order('name')));
-    if (action === 'events') return await readEvents(client, query.get('start'), query.get('end'));
-    if (action === 'detail' && uuid(query.get('id'))) return await eventDetail(client, auth, query.get('id'));
-    if (action === 'day' && day(query.get('date'))) return response(await dayContent(client, auth, 'calendar_date', query.get('date')));
-    if (action === 'attachment' && uuid(query.get('id'))) return await asset(client, action, query.get('id'));
-    return response({ error: 'Unbekannte Anfrage' }, 404);
-  } catch (error) {
-    if (error?.code === 'PGRST301' || error?.code === 'PGRST303') return refused();
-    return fail();
-  }
-}
-
-async function memberSave(client, body) {
-  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-  const phone = typeof body.phone === 'string' ? body.phone.trim().replace(/[\s/().-]/g, '') : '';
-  if (!text(body.name, 120, true) || !text(email, 254, true) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
-      !/^06(?:5[0-3579]|6[013-9]|[7-9][0-9])\d{7,9}$/.test(phone) ||
-      !['super_admin', 'co_admin', 'member'].includes(body.role) || !['active', 'inactive'].includes(body.status)) return badInput();
-  const values = { name: body.name.trim(), email, phone, role: body.role, status: body.status };
-  if (!body.id) {
-    if (body.role === 'super_admin') return badInput();
-    const admin = adminClient();
-    const profile = checked(await admin.auth.admin.createUser({ email, email_confirm: true })).user;
-    const insert = await client.from('members').insert({ ...values, auth_user_id: profile.id });
-    if (insert.error) {
-      await admin.auth.admin.deleteUser(profile.id);
-      throw insert.error;
-    }
-  } else {
-    if (!uuid(body.id)) return badInput();
-    const previous = checked(await client.from('members').select('auth_user_id,email,phone,role')
-      .eq('id', body.id).single());
-    if (previous.role === 'super_admin' && (values.phone !== previous.phone || values.email !== previous.email ||
-      values.status !== 'active')) return response({ error: 'Ändere die eigenen Kontaktdaten im Supabase-Projekt.' }, 400);
-    if (body.role === 'super_admin' && previous.role !== 'super_admin') return badInput();
-    const admin = adminClient();
-    const authUser = checked(await admin.auth.admin.getUserById(previous.auth_user_id)).user;
-    const emailNeedsSync = authUser.email?.toLowerCase() !== email;
-    if (emailNeedsSync) values.status = 'inactive';
-    checked(await client.from('members').update(values).eq('id', body.id));
-    if (emailNeedsSync) {
-      const result = await admin.auth.admin.updateUserById(previous.auth_user_id, { email, email_confirm: true });
-      if (result.error) return response({ error: 'Das Profil ist gesperrt. Die E-Mail im Anmeldekonto konnte nicht geändert werden. Prüfe, ob sie bereits verwendet wird.' }, 409);
-    }
-  }
-  return neutral();
-}
-
-async function mutate(client, auth, action, body) {
-  if (['member-save', 'category-save', 'category-delete', 'settings-save', 'team-save'].includes(action) && auth.role !== 'super_admin') {
-    return response({ error: 'Nur der Hauptadmin darf diese Daten verwalten.' }, 403);
-  }
-  if (action === 'team-save') {
-    const { id = null, name, captain_id = null, deputy_captain_id = null, player_ids } = body;
-    if ([id, captain_id, deputy_captain_id].some(value => value !== null && !uuid(value)) ||
-      !text(name, 120, true) || !Array.isArray(player_ids) || !player_ids.every(uuid)) return badInput();
-    if (captain_id && deputy_captain_id && captain_id.toLowerCase() === deputy_captain_id.toLowerCase()) {
-      return response({ error: 'Kapitän und Stellvertreter müssen unterschiedliche Personen sein.' }, 400);
-    }
-    const result = await client.rpc('save_team', {
-      target_team: id, team_name: name, captain_member: captain_id,
-      deputy_member: deputy_captain_id, player_members: player_ids,
-    });
-    if (result.error?.code === '23505') {
-      return response({ error: 'Eine Mannschaft mit diesem Namen gibt es bereits.' }, 409);
-    }
-    if (result.error?.code === '23503') {
-      return response({ error: 'Ein ausgewähltes Mitglied ist nicht mehr verfügbar. Bitte lade die Verwaltung neu.' }, 409);
-    }
-    if (result.error?.code === 'P0001' && result.error.message === 'Die Mannschaft wurde nicht gefunden.') {
-      return response({ error: result.error.message }, 404);
-    }
-    return response({ id: checked(result) });
-  }
-  if (action === 'member-save') return await memberSave(client, body);
-  if (action === 'category-save') {
-    if ((body.id && !uuid(body.id)) || !text(body.name, 80, true) || !/^#[0-9a-f]{6}$/i.test(body.color)) return badInput();
-    const values = { name: body.name.trim(), color: body.color };
-    checked(await (body.id ? client.from('categories').update(values).eq('id', body.id) : client.from('categories').insert(values)));
-    return neutral();
-  }
-  if (action === 'category-delete' && uuid(body.id)) {
-    const result = await client.from('categories').delete().eq('id', body.id);
-    if (result.error?.code === '23503') return response({ error: 'Diese Kategorie ist noch einem Termin zugeordnet.' }, 409);
-    checked(result);
-    return neutral();
-  }
-  if (action === 'settings-save') {
-    if (!text(body.club_name, 120, true) || !text(body.subtitle, 200) || !text(body.privacy_notice, 20000, true)) return badInput();
-    checked(await client.from('club_settings').update({
-      club_name: body.club_name.trim(), subtitle: body.subtitle.trim() || null, privacy_notice: body.privacy_notice.trim(),
-    }).eq('singleton', true));
-    return neutral();
-  }
-  if (action === 'event-save') {
-    if ((body.id && !uuid(body.id)) || !text(body.title, 160, true) || !uuid(body.category_id) ||
-      !day(body.event_date) || !time(body.start_time) || !time(body.end_time) ||
-      !text(body.location, 240) || !text(body.description, 10000)) return badInput();
-
-    if (body.end_date !== undefined &&
-      (!day(body.end_date) || body.end_date < body.event_date)) {
-      return response({ error: 'Das Enddatum muss am oder nach dem Startdatum liegen.' }, 400);
-    }
-    if (body.team_id !== undefined) {
-      if (body.team_id !== null && !uuid(body.team_id)) return badInput();
-      const category = checked(await client.from('categories').select('captain_editable')
-        .eq('id', body.category_id).maybeSingle());
-      if (!category) return response({ error: 'Diese Kategorie ist nicht verfügbar.' }, 400);
-      if (category.captain_editable && !body.team_id) {
-        return response({ error: 'Bitte wähle eine Mannschaft für das Ligaspiel.' }, 400);
-      }
-      if (!category.captain_editable && body.team_id) {
-        return response({ error: 'Eine Mannschaft kann nur einem Ligaspiel zugeordnet werden.' }, 400);
-      }
-    }
-    const values = {
-      title: body.title.trim(), category_id: body.category_id, event_date: body.event_date,
-      start_time: body.start_time, end_time: body.end_time, location: body.location.trim(), description: body.description,
-      ...(body.end_date !== undefined ? { end_date: body.end_date } : {}),
-      ...(body.team_id !== undefined ? { team_id: body.team_id } : {}),
+function Install() {
+  const [prompt, setPrompt] = useState(null);
+  const [installed, setInstalled] = useState(false);
+  useEffect(() => {
+    const listener = event => { event.preventDefault(); setPrompt(event); };
+    const done = () => { setPrompt(null); setInstalled(true); };
+    setInstalled(matchMedia('(display-mode: standalone)').matches || navigator.standalone === true);
+    window.addEventListener('beforeinstallprompt', listener);
+    window.addEventListener('appinstalled', done);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', listener);
+      window.removeEventListener('appinstalled', done);
     };
-    const operation = body.id ? client.from('events').update(values).eq('id', body.id) : client.from('events').insert(values);
-    const record = checked(await operation.select('id').maybeSingle());
-    return record ? response(record) : response({ error: 'Du darfst diesen Termin nicht ändern.' }, 403);
+  }, []);
+  if (installed) return null;
+  return <details className="install"><summary>App auf Handy installieren</summary>
+    {prompt && <button className="primary" onClick={async () => {
+      await prompt.prompt();
+      setPrompt(null);
+    }}>Jetzt installieren</button>}
+    <ol><li><strong>iPhone:</strong> In Safari öffnen. Auf <strong>Teilen</strong> tippen und <strong>Zum Home-Bildschirm</strong> wählen. Mit <strong>Hinzufügen</strong> bestätigen.</li>
+      <li><strong>Android:</strong> In Chrome öffnen. Im Menü <strong>App installieren</strong> oder <strong>Zum Startbildschirm hinzufügen</strong> wählen.</li></ol>
+  </details>;
+}
+
+function PrivacyText({ settings }) {
+  return <article className="privacy-text">{settings.privacy_notice || 'Der Verein hat den Datenschutzhinweis noch nicht hinterlegt.'}</article>;
+}
+
+function Login({ settings, onLogin }) {
+  const [stage, setStage] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function submit(event) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    setBusy(true);
+    setError('');
+    try {
+      if (!stage) {
+        await api('login', { email: values.get('email'), phone: values.get('phone') }, null, false);
+        setStage(true);
+      } else {
+        await api('verify', { code: String(values.get('code')).trim() }, null, false);
+        await onLogin();
+      }
+    } catch (problem) { setError(problem.message); }
+    finally { setBusy(false); }
   }
-  if (action === 'event-delete' && uuid(body.id)) {
-    const record = checked(await client.from('events').delete().eq('id', body.id).select('id').maybeSingle());
-    return record ? neutral() : response({ error: 'Termin konnte nicht gelöscht werden.' }, 403);
+  return <section className="panel login">
+    <h1>Beim Vereinskalender anmelden</h1>
+    <p>{stage ? 'Wenn deine Angaben zu einem aktiven Vereinsprofil passen, erhältst du einen Einmalcode per E-Mail.' :
+      'Melde dich mit deinen beim Verein hinterlegten Kontaktdaten an.'}</p>
+    <form onSubmit={submit} key={String(stage)}>
+      {stage ? <label>Einmalcode<input name="code" autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6,10}" autoFocus required /></label> :
+        <><label>E-Mail-Adresse<input name="email" type="email" autoComplete="email" maxLength={254} required /></label>
+          <label>Österreichische Handynummer<input name="phone" type="tel" inputMode="tel" autoComplete="tel-national" placeholder="0664 …" maxLength={64} required /></label>
+          <p className="muted hint">Gib deine Nummer mit der führenden 0 ein.</p></>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <button className="primary" disabled={busy}>{busy ? 'Bitte warten …' : stage ? 'Anmelden' : 'Einmalcode anfordern'}</button>
+      {stage && <button type="button" disabled={busy} onClick={() => { setStage(false); setError(''); }}>Daten ändern oder neuen Code anfordern</button>}
+    </form>
+    <details className="install"><summary>Datenschutzhinweis</summary><PrivacyText settings={settings} /></details>
+    <Install />
+  </section>;
+}
+
+function eventLastCalendarDay(event) {
+  const endDate = eventEndDate(event);
+  return endDate > event.event_date && /^00:00(?::00(?:\.0+)?)?$/.test(event.end_time)
+    ? shiftDay(endDate, -1) : endDate;
+}
+
+function CalendarMarkers({ items, categoriesById }) {
+  if (!items.length) return null;
+  const rows = [items.slice(0, 3), items.slice(3, 5)].filter(row => row.length > 0);
+  const extra = items.length - 5;
+
+  return <span aria-hidden="true" style={{
+    display: 'grid', gap: 2, margin: '3px auto 0', width: 'clamp(22px, 8vw, 40px)',
+  }}>
+    {rows.map((row, index) => <span key={index} style={{
+      display: 'flex', alignItems: 'center', gap: 2, minHeight: 6,
+    }}>
+      {row.map(event => <span key={event.id} style={{
+        flex: '1 1 0', minWidth: 0, height: 6, borderRadius: 2,
+        backgroundColor: categoriesById.get(event.category_id)?.color || '#46596b',
+        boxShadow: 'inset 0 0 0 1px rgba(22, 40, 58, 0.35)',
+      }} />)}
+      {index === 1 && extra > 0 && <span style={{
+        fontSize: '0.625rem', lineHeight: 1, fontWeight: 700, whiteSpace: 'nowrap',
+      }}>{extra > 99 ? '99+' : '+' + extra}</span>}
+    </span>)}
+  </span>;
+}
+
+function CalendarPoll({ poll, pending, vote }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (poll.isClosed) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [poll.isClosed]);
+
+  const closed = poll.isClosed || Date.parse(poll.closesAt) <= now;
+  const options = [...poll.options].sort((a, b) => a.order - b.order);
+
+  return <div className="subpanel">
+    <strong>{poll.question}</strong>
+    <p className="muted">{closed ? 'Abstimmung beendet' : 'Abstimmen bis ' + displayInstant(poll.closesAt)}</p>
+    {closed ? <ul className="participants">
+      {options.map(option => <li key={option.id}>{option.label} · {option.votes}
+        {option.selected ? ' (deine Stimme)' : ''}</li>)}
+    </ul> : <div className="buttons" role="group" aria-label="Antwort auswählen">
+      {options.map(option => <button key={option.id} type="button" aria-pressed={option.selected}
+        disabled={pending} onClick={() => {
+          if (!option.selected) vote(poll.id, option.id);
+        }}>{option.label} · {option.votes}</button>)}
+    </div>}
+  </div>;
+}
+
+function Calendar({ selected, setSelected, mode, setMode, events, categories, openEvent, tab, pending, vote }) {
+  const current = today();
+  const [start, end] = period(selected, mode);
+  const annualHolidays = { ...holidays(Number(start.slice(0, 4))), ...holidays(Number(end.slice(0, 4))) };
+  const categoriesById = new Map(categories.map(category => [category.id, category]));
+  const lastDays = new Map(events.map(event => [event.id, eventLastCalendarDay(event)]));
+  const eventsOn = day => events.filter(event => event.event_date <= day && lastDays.get(event.id) >= day);
+  function step(direction) {
+    if (mode === 'Tag' || mode === 'Woche') setSelected(shiftDay(selected, direction * (mode === 'Woche' ? 7 : 1)));
+    else setSelected(shiftMonth(selected, direction * (mode === 'Jahr' ? 12 : 1)));
   }
-  if (action === 'league-rsvp-settings') {
-    if (auth.role !== 'super_admin' && auth.role !== 'co_admin') {
-      return response({ error: 'Nur Haupt- und Nebenadmins dürfen die Teilnahmeoptionen ändern.' }, 403);
+  const title = mode === 'Tag' ? displayDay(selected) : mode === 'Woche'
+    ? numericDay(start) + ' – ' + numericDay(shiftDay(end, -1)) : mode === 'Jahr' ? selected.slice(0, 4) : displayMonth(selected);
+  const gridStart = mode === 'Monat' ? period(start, 'Woche')[0] : start;
+  const gridDays = mode === 'Monat' ? Array.from({ length: 42 }, (_, index) => shiftDay(gridStart, index)) :
+    mode === 'Woche' ? Array.from({ length: 7 }, (_, index) => shiftDay(start, index)) : [];
+  const visibleEvents = tab === 'Termine' ? events : eventsOn(selected);
+  const canStepBack = Number(selected.slice(0, 4)) > 1 || selected > '0001-01-07';
+  const canStepForward = Number(selected.slice(0, 4)) < 9998;
+  return <>
+    <section className="panel calendar"><h1>{tab}</h1>
+      <div className="segmented" aria-label="Kalenderansicht">{modes.map(item => <button key={item} type="button"
+        aria-pressed={mode === item} onClick={() => setMode(item)}>{item}</button>)}</div>
+      <div className="toolbar">
+        <button onClick={() => step(-1)} disabled={!canStepBack} aria-label="Vorheriger Zeitraum">‹</button>
+        <h2 aria-live="polite">{title}</h2>
+        <button onClick={() => step(1)} disabled={!canStepForward} aria-label="Nächster Zeitraum">›</button>
+        <button onClick={() => setSelected(current)}>Heute</button>
+      </div>
+      {tab === 'Kalender' && gridDays.length > 0 && <div className="month-grid">
+        {['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'].map(weekday => <div className="weekday" key={weekday}>{weekday}</div>)}
+        {gridDays.map(day => {
+          const items = day < start || day >= end ? [] : eventsOn(day);
+          return <button type="button" key={day}
+          className={annualHolidays[day] ? 'holiday' : ''}
+          data-outside={day < start || day >= end}
+          aria-pressed={day === selected} aria-current={day === current ? 'date' : undefined}
+          aria-label={[displayDay(day), annualHolidays[day], items.length > 0 && (items.length === 1 ? '1 Termin' : items.length + ' Termine')].filter(Boolean).join(', ')}
+          onClick={() => setSelected(day)}>
+          <span>{Number(day.slice(-2))}</span>
+          <CalendarMarkers items={items} categoriesById={categoriesById} />
+        </button>;
+        })}
+      </div>}
+      {tab === 'Kalender' && mode === 'Jahr' && <div className="year-grid">{Array.from({ length: 12 }, (_, index) => {
+        const month = shiftMonth(start, index);
+        const nextMonth = shiftMonth(month, 1);
+        const amount = events.filter(event => event.event_date < nextMonth && lastDays.get(event.id) >= month).length;
+        return <button key={month} onClick={() => { setSelected(month); setMode('Monat'); }}>{displayMonth(month)} <small>{amount}</small></button>;
+      })}</div>}
+      {tab === 'Kalender' && annualHolidays[selected] && <p className="holiday-name">{annualHolidays[selected]}</p>}
+      {tab === 'Kalender' && Object.entries(annualHolidays).some(([day]) => day >= start && day < end) &&
+        <details className="install"><summary>Feiertage im Zeitraum</summary><ul className="holiday-list">
+          {Object.entries(annualHolidays).filter(([day]) => day >= start && day < end).sort(([a], [b]) => a.localeCompare(b))
+            .map(([day, name]) => <li key={day}>{numericDay(day)} · {name}</li>)}</ul></details>}
+    </section>
+    <section className="panel">
+      <h2>{tab === 'Termine' ? 'Termine im Zeitraum' : displayDay(selected)}</h2>
+      {!visibleEvents.length && <p className="muted">Für diese Auswahl sind keine Termine eingetragen.</p>}
+      <ul className="event-list">{visibleEvents.map(event => {
+        const category = categoriesById.get(event.category_id);
+        const endDate = eventEndDate(event);
+        return <li key={event.id}><button className="event-card" onClick={() => openEvent(event.id, event)}>
+          <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr{endDate !== event.event_date
+            ? ' bis ' + numericDay(endDate) + ' · ' + event.end_time.slice(0, 5) + ' Uhr' : ''}{event.location ? ' · ' + event.location : ''}</span>
+            {event.leagueCounts && <span>
+              <strong>{event.leagueCounts.yes} {Number(event.leagueCounts.yes) === 1 ? 'Zusage' : 'Zusagen'}</strong>
+              {' · '}
+              <strong>{event.leagueCounts.no} {Number(event.leagueCounts.no) === 1 ? 'Absage' : 'Absagen'}</strong>
+            </span>}
+          </span>
+          {category && <span className="category"><span className="dot" style={{ background: category.color }} />{category.name}</span>}
+        </button>
+          {event.calendarPoll && <CalendarPoll key={event.calendarPoll.id} poll={event.calendarPoll}
+            pending={pending} vote={vote} />}
+        </li>;
+      })}</ul>
+    </section>
+  </>;
+}
+
+function eventEndDate(event) {
+  return event.end_date || (
+    event.end_time < event.start_time ? shiftDay(event.event_date, 1) : event.event_date
+  );
+}
+
+function EventForm({ event, day, categories, teams, onSave, onCancel, pending }) {
+  const [categoryId, setCategoryId] = useState(event?.category_id ?? categories[0]?.id ?? '');
+  const [teamId, setTeamId] = useState(event?.team_id ?? '');
+  const league = categories.some(category => category.id === categoryId && category.captain_editable);
+  const [startDate, setStartDate] = useState(event?.event_date || day);
+  const [endDate, setEndDate] = useState(event ? eventEndDate(event) : day);
+  const [error, setError] = useState('');
+  return <form onSubmit={submit => {
+    submit.preventDefault();
+    const data = Object.fromEntries(new FormData(submit.currentTarget));
+    if (data.end_date === data.event_date && data.end_time <= data.start_time) {
+      setError('Die Endzeit muss nach dem Beginn liegen. Wähle bei einem Termin über Mitternacht den Folgetag als Bis-Datum.');
+      return;
     }
-    const { id, yes, no, closesAt = null } = body;
-    if (!uuid(id) || !text(yes, 80, true) || !text(no, 80, true) ||
-      (closesAt !== null && (!text(closesAt, 40, true) || !Number.isFinite(Date.parse(closesAt))))) return badInput();
-    if (yes.trim().toLowerCase() === no.trim().toLowerCase()) {
-      return response({ error: 'Bitte gib für jede Antwort einen eigenen Text ein.' }, 400);
+    setError('');
+    onSave({ ...data, id: event?.id, team_id: league ? teamId : null });
+  }}>
+    <label>Titel<input name="title" defaultValue={event?.title} maxLength={160} required autoFocus /></label>
+    <label>Kategorie<select name="category_id" value={categoryId} required
+      onChange={change => {
+        setCategoryId(change.target.value);
+        setError('');
+      }}>
+      <option value="" disabled>Kategorie auswählen</option>
+      {categories.map(category => <option value={category.id} key={category.id}>{category.name}</option>)}
+    </select></label>
+    {league && <label>Mannschaft<select name="team_id" value={teamId} required
+      onChange={change => setTeamId(change.target.value)}>
+      <option value="">Mannschaft auswählen</option>
+      {teams.map(team => <option value={team.id} key={team.id}>{team.name}</option>)}
+    </select></label>}
+    {league && !teams.length && <p className="muted hint">Für dein Konto ist derzeit keine Mannschaft für Ligaspiele verfügbar.</p>}
+    <div className="columns">
+      <label>Von-Datum<input name="event_date" type="date" value={startDate} required
+        onChange={change => {
+          const nextDate = change.target.value;
+          if (endDate === startDate || (nextDate && endDate < nextDate)) setEndDate(nextDate);
+          setStartDate(nextDate);
+          setError('');
+        }} /></label>
+      <label>Bis-Datum<input name="end_date" type="date" value={endDate} min={startDate} required
+        onChange={change => { setEndDate(change.target.value); setError(''); }} /></label>
+    </div>
+    <div className="columns"><label>Beginn<input name="start_time" type="time" defaultValue={event?.start_time.slice(0, 5) || '18:00'} required /></label>
+      <label>Ende<input name="end_time" type="time" defaultValue={event?.end_time.slice(0, 5) || '20:00'} required /></label></div>
+    {error && <p className="error" role="alert">{error}</p>}
+    <label>Ort<input name="location" defaultValue={event?.location} maxLength={240} /></label>
+    <label>Beschreibung<textarea name="description" rows={4} defaultValue={event?.description} maxLength={10000} /></label>
+    <div className="buttons"><button className="primary" disabled={pending || !categories.length || (league && !teams.some(team => team.id === teamId))}>Termin speichern</button>
+      <button type="button" onClick={onCancel}>Abbrechen</button></div>
+  </form>;
+}
+
+function download(event) {
+  const url = URL.createObjectURL(new Blob([calendarFile(event)], { type: 'text/calendar;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'hypercane-termin.ics';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function PollForm({ poll, pending, submit, cancel }) {
+  const existing = poll ? [...poll.poll_options].sort((a, b) => a.position - b.position) : [];
+  const legacy = Boolean(poll && (poll.multiple_choice || existing.length !== 2));
+  const hasVotes = poll?.totals.some(option => Number(option.votes) > 0) ?? false;
+  const [options, setOptions] = useState(() => poll
+    ? existing.map(item => item.label)
+    : ['Ich bin dabei', 'Ich bin nicht dabei']);
+  const [error, setError] = useState('');
+
+  return <form onSubmit={event => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const labels = options.map(option => option.trim());
+    if (labels.some(label => !label) || new Set(labels.map(label => label.toLowerCase())).size !== labels.length) {
+      setError('Bitte gib für jede Antwort einen eigenen Text ein.');
+      return;
     }
-    const saved = checked(await client.rpc('set_league_rsvp_settings', {
-      target_event: id, yes_label: yes, no_label: no,
-      closes_at: closesAt === null ? null : new Date(closesAt).toISOString(),
-    }));
-    return saved ? neutral() : response({
-      error: 'Die Einstellungen konnten nicht gespeichert werden. Prüfe, ob die Frist offen und spätestens beim Spielbeginn ist.',
-    }, 409);
-  }
-  if (action === 'rsvp' && uuid(body.id) && ['going', 'declined'].includes(body.value)) {
-    const blocked = () => response({ error: 'Die Teilnahmefrist ist abgelaufen oder du bist dieser Mannschaft nicht zugeordnet.' }, 403);
-    const existing = await client.from('event_rsvps').insert({ event_id: body.id, member_id: auth.member_id, response: body.value });
-    if (existing.error?.code === '23505') {
-      const updated = await client.from('event_rsvps').update({ response: body.value }).eq('event_id', body.id)
-        .eq('member_id', auth.member_id).select('member_id').maybeSingle();
-      if (updated.error?.code === '42501' || !checked(updated)) return blocked();
-    } else {
-      if (existing.error?.code === '42501') return blocked();
-      checked(existing);
-    }
-    return neutral();
-  }
-  if (action === 'comment-save' && text(body.text, 4000, true) && uuid(body.event)) {
-    if (body.id && !uuid(body.id)) return badInput();
-    const operation = body.id ? client.from('event_comments').update({ body: body.text.trim() }).eq('id', body.id)
-      : client.from('event_comments').insert({ event_id: body.event, body: body.text.trim() });
-    const row = checked(await operation.select('id').maybeSingle());
-    return row ? neutral() : response({ error: 'Kommentar konnte nicht gespeichert werden.' }, 403);
-  }
-  if (action === 'comment-delete' && uuid(body.id)) {
-    const row = checked(await client.from('event_comments').delete().eq('id', body.id).select('id').maybeSingle());
-    return row ? neutral() : response({ error: 'Kommentar konnte nicht gelöscht werden.' }, 403);
-  }
-  if (action === 'poll-calendar') {
-    if (auth.role !== 'super_admin' && auth.role !== 'co_admin') {
-      return response({ error: 'Nur Haupt- und Nebenadmins dürfen die Startseiten-Umfrage ändern.' }, 403);
-    }
-    if (!uuid(body.id) || typeof body.enabled !== 'boolean') return badInput();
-    const result = await client.rpc('set_calendar_poll', { target_poll: body.id, enabled: body.enabled });
-    if (result.error?.code === 'P0001') return response({ error: result.error.message }, 400);
-    checked(result);
-    return neutral();
-  }
-  if (action === 'vote' && uuid(body.id) && Array.isArray(body.options) && body.options.length <= 6 && body.options.every(uuid)) {
-    checked(await client.rpc('cast_votes', { poll_id: body.id, option_ids: body.options }));
-    return neutral();
-  }
-  if (action === 'poll-save') {
-    if ((body.id && !uuid(body.id)) || (body.event ? !uuid(body.event) : !day(body.date)) ||
-      !text(body.question, 500, true) || typeof body.multiple !== 'boolean' ||
-      !text(body.closes, 50, true) || !Number.isFinite(Date.parse(body.closes)) ||
-      !Array.isArray(body.options) || body.options.length < 2 || body.options.length > 6 ||
-      !body.options.every(option => text(option, 240, true))) return badInput();
-    checked(await client.rpc('save_poll', {
-      poll_id: body.id || null, event_id: body.event || null, calendar_date: body.event ? null : body.date,
-      question: body.question.trim(), multiple_choice: body.multiple, closes_at: body.closes, options: body.options,
-    }));
-    return neutral();
-  }
-  if (action === 'poll-close' && uuid(body.id)) {
-    checked(await client.rpc('close_poll', { poll_id: body.id }));
-    return neutral();
-  }
-  if (action === 'poll-delete' && uuid(body.id)) {
-    const row = checked(await client.from('polls').delete().eq('id', body.id).select('id').maybeSingle());
-    return row ? neutral() : response({ error: 'Umfrage konnte nicht gelöscht werden.' }, 403);
-  }
-  return badInput();
+    try {
+      const closes = viennaInstant(data.get('closes'));
+      setError('');
+      submit({
+        id: poll?.id,
+        question: data.get('question'),
+        multiple: legacy && poll.multiple_choice,
+        closes,
+        options: labels,
+      });
+    } catch (issue) { setError(issue.message); }
+  }}>
+    <label>Frage<input name="question" defaultValue={poll?.question} maxLength={500} required /></label>
+    {options.map((option, index) => <label key={index}>Antwort {index + 1}
+      <input required maxLength={240} value={option} readOnly={legacy || hasVotes}
+        onChange={event => setOptions(previous => previous.map((other, idx) =>
+          idx === index ? event.target.value : other))} />
+    </label>)}
+    {legacy ? <p className="muted hint">Diese bestehende Umfrage behält ihre bisherigen Antworten und ihren Auswahlmodus.</p>
+      : hasVotes && <p className="muted hint">Es wurde bereits abgestimmt. Die Antworttexte bleiben daher fest.</p>}
+    <label>Ablaufdatum und Uhrzeit (Wien)<input name="closes" type="datetime-local"
+      defaultValue={poll ? localDateTime(poll.closes_at) : shiftDay(today(), 1) + 'T20:00'} required /></label>
+    {error && <p role="alert" className="error">{error}</p>}
+    <div className="buttons"><button className="primary" disabled={pending}>Umfrage speichern</button>
+      <button type="button" onClick={cancel}>Abbrechen</button></div>
+  </form>;
+}
+
+function Poll({ poll, admin, pending, perform, reload, edit, eventPoll }) {
+  const [selected, setSelected] = useState(poll.selected);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const closed = poll.is_closed || Date.parse(poll.closes_at) <= now;
+  const sorted = [...poll.poll_options].sort((a, b) => a.position - b.position);
+  return <article className="subpanel"><h3>{poll.question}</h3>
+    <p className="muted">{closed ? 'Abstimmung beendet am ' : 'Abstimmung bis '}{displayInstant(closed && poll.closed_at ? poll.closed_at : poll.closes_at)}</p>
+    <form onSubmit={event => { event.preventDefault(); perform('vote', { id: poll.id, options: selected }, reload); }}>
+      <fieldset disabled={closed || pending}><legend>{poll.multiple_choice ? 'Mehrere Antworten möglich' : 'Eine Antwort möglich'}</legend>
+        {sorted.map(option => <label className="check" key={option.id}>
+          <input type={poll.multiple_choice ? 'checkbox' : 'radio'} name={poll.id} checked={selected.includes(option.id)}
+            onChange={event => setSelected(poll.multiple_choice ? event.target.checked
+              ? [...selected, option.id] : selected.filter(id => id !== option.id) : [option.id])} />
+          <span>{option.label} · {poll.totals.find(item => item.option_id === option.id)?.votes ?? 0}</span></label>)}
+      </fieldset>
+      {!closed && <div className="buttons"><button className="primary" disabled={pending || !selected.length}>Abstimmen</button>
+        {poll.selected.length > 0 && <button type="button" disabled={pending} onClick={() => perform('vote', { id: poll.id, options: [] }, reload)}>Stimme zurückziehen</button>}</div>}
+    </form>
+    {admin && <div className="buttons">
+      {eventPoll && (poll.show_on_calendar || (!poll.multiple_choice && sorted.length === 2)) &&
+        <button type="button" disabled={pending} aria-pressed={Boolean(poll.show_on_calendar)}
+          onClick={() => perform('poll-calendar', { id: poll.id, enabled: !poll.show_on_calendar }, reload)}>
+          {poll.show_on_calendar ? 'Von der Startseite entfernen' : 'Auf der Startseite anzeigen'}
+        </button>}
+      {!closed && <><button disabled={pending} onClick={() => edit(poll)}>Umfrage bearbeiten</button>
+        <button disabled={pending} onClick={() => perform('poll-close', { id: poll.id }, reload)}>Umfrage schließen</button></>}
+      <button className="danger" disabled={pending} onClick={() => {
+        if (confirm('Umfrage und alle Stimmen endgültig löschen?')) perform('poll-delete', { id: poll.id }, reload);
+      }}>Umfrage löschen</button>
+    </div>}
+  </article>;
 }
 
 const posterMaxBytes = 600_000;
-const posterFormMaxBytes = posterMaxBytes + 8192;
 
-function isPosterWebp(bytes) {
-  if (bytes.length < 25 || bytes.toString('ascii', 0, 4) !== 'RIFF' ||
-      bytes.toString('ascii', 8, 12) !== 'WEBP' || bytes.readUInt32LE(4) !== bytes.length - 8) return false;
-
-  let offset = 12;
-  let frames = 0;
-  let canvas;
-  let frame;
-  while (offset + 8 <= bytes.length) {
-    const type = bytes.toString('ascii', offset, offset + 4);
-    const size = bytes.readUInt32LE(offset + 4);
-    const start = offset + 8;
-    offset = start + size + size % 2;
-    if (offset > bytes.length) return false;
-
-    if (type === 'ANIM' || type === 'ANMF') return false;
-    if (type === 'VP8X') {
-      if (canvas || start !== 20 || size !== 10 || (bytes[start] & 2)) return false;
-      canvas = [1 + bytes.readUIntLE(start + 4, 3), 1 + bytes.readUIntLE(start + 7, 3)];
-    }
-    if (type === 'VP8 ') {
-      if (size <= 10 || (bytes[start] & 1) || bytes.readUIntBE(start + 3, 3) !== 0x9d012a) return false;
-      frames++;
-      frame = [bytes.readUInt16LE(start + 6) & 0x3fff, bytes.readUInt16LE(start + 8) & 0x3fff];
-    }
-    if (type === 'VP8L') {
-      if (size <= 5 || bytes[start] !== 0x2f || bytes[start + 4] >> 5 !== 0) return false;
-      const dimensions = bytes.readUInt32LE(start + 1);
-      frames++;
-      frame = [1 + (dimensions & 0x3fff), 1 + ((dimensions >>> 14) & 0x3fff)];
-    }
+async function preparePoster(file) {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) &&
+      (file.type || !/\.(?:png|jpe?g|webp)$/i.test(file.name))) {
+    throw new Error('Bitte wähle ein PNG-, JPEG- oder WebP-Bild.');
   }
+  const original = URL.createObjectURL(file);
+  const image = new Image();
+  image.src = original;
 
-  return offset === bytes.length && frames === 1 &&
-    frame.every((side, index) => side >= 1 && side <= 2000 && (!canvas || canvas[index] === side));
-}
-
-async function readPosterForm(request, contentType) {
-  if (!request.body) return null;
-  const reader = request.body.getReader();
-  const chunks = [];
-  let size = 0;
   try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > posterFormMaxBytes) {
-        await reader.cancel();
-        return null;
+    try { await image.decode(); } catch { throw new Error('Das Bild konnte nicht geöffnet werden.'); }
+    const longest = Math.max(image.naturalWidth, image.naturalHeight);
+    if (!longest) throw new Error('Das Bild konnte nicht geöffnet werden.');
+    const header = new Uint8Array(await file.slice(0, 21).arrayBuffer());
+    const magic = String.fromCharCode(...header.slice(8, 12));
+    const animated = String.fromCharCode(...header.slice(12, 16)) === 'VP8X' && (header[20] & 2);
+    if (magic === 'WEBP' && !animated && file.size <= posterMaxBytes && longest <= 2000) return file;
+
+    let scale = Math.min(1, 2000 / longest);
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Die Bildumwandlung ist in diesem Browser nicht verfügbar.');
+    for (let attempt = 0; attempt < 4; attempt++) {
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.86, 0.77, 0.68]) {
+        const result = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', quality));
+        if (result?.type !== 'image/webp') {
+          throw new Error('Dieser Browser kann keine WebP-Dateien erstellen. Wähle eine fertige WebP-Datei oder verwende einen anderen Browser.');
+        }
+        if (result.size <= posterMaxBytes) return result;
       }
-      chunks.push(value);
+      scale *= 0.8;
     }
-    return await new Response(Buffer.concat(chunks, size), {
-      headers: { 'Content-Type': contentType },
-    }).formData();
+    throw new Error('Das Bild lässt sich nicht auf 600 KB verkleinern. Bitte wähle ein kleineres Bild.');
   } finally {
-    reader.releaseLock();
+    URL.revokeObjectURL(original);
   }
 }
 
-async function uploadEventPoster(request, contentType) {
-  const token = request.cookies.get(cookieNames.access)?.value;
-  if (!token) return refused();
-  const client = userClient(token);
-  const auth = await profile(client);
-  if (!auth) return refused();
-  if (auth.role !== 'super_admin' || !auth.privacy_accepted_at) {
-    return response({ error: 'Nur der Hauptadmin darf Plakate hochladen.' }, 403);
-  }
+function PosterUpload({ eventId, pending, perform, reload }) {
+  const [open, setOpen] = useState(false);
+  const [photo, setPhoto] = useState(null);
+  const [preview, setPreview] = useState('');
+  const [preparing, setPreparing] = useState(false);
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
 
-  const sizeError = () => response({ error: 'Das Plakat darf höchstens 600 KB groß sein.' }, 413);
-  if (Number(request.headers.get('content-length')) > posterFormMaxBytes) return sizeError();
-  let form;
-  try {
-    form = await readPosterForm(request, contentType);
-  } catch {
-    return badInput();
-  }
-  if (!form) return sizeError();
-  const title = form.get('title');
-  const eventId = form.get('event_id');
-  const file = form.get('file');
-  if (!uuid(eventId) || !text(title, 160, true) || !(file instanceof File) || !file.size) return badInput();
-  if (file.size > posterMaxBytes) return sizeError();
-  const bytes = Buffer.from(await file.arrayBuffer());
-  if (!isPosterWebp(bytes)) {
-    return response({ error: 'Das Plakat muss ein einzelnes WebP-Bild mit höchstens 2.000 Pixeln pro Seite sein.' }, 415);
-  }
-
-  const privileged = adminClient();
-  const bucket = privileged.storage.from('event-attachments');
-  const record = checked(await client.from('event_attachments')
-    .insert({ event_id: eventId, title: title.trim(), extension: 'webp' })
-    .select('id,object_path').single());
-  try {
-    checked(await bucket.upload(record.object_path, bytes, {
-      contentType: 'image/webp', cacheControl: '0', upsert: false,
-    }));
-  } catch (problem) {
-    const removed = await bucket.remove([record.object_path]);
-    if (!removed.error) {
-      checked(await privileged.from('event_attachments').delete()
-        .eq('id', record.id).eq('object_path', record.object_path));
+  useEffect(() => {
+    if (!photo) {
+      setPreview('');
+      return;
     }
-    throw problem;
-  }
+    const url = URL.createObjectURL(photo);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [photo]);
 
-  return response({ id: record.id }, 201);
+  return <div className="subpanel">
+    {saved && <p role="status">Plakat wurde hinzugefügt.</p>}
+    {open ? <form onSubmit={submit => {
+      submit.preventDefault();
+      if (!photo || preparing || pending) return;
+      const title = new FormData(submit.currentTarget).get('title');
+      const data = new FormData();
+      data.set('event_id', eventId);
+      data.set('title', title);
+      data.set('file', photo, 'plakat.webp');
+      perform('poster-upload', data, async () => {
+        setOpen(false);
+        setPhoto(null);
+        setSaved(true);
+        await reload();
+      });
+    }}>
+      <label>Plakattitel<input name="title" maxLength={160} required /></label>
+      <label>Bild auswählen<input type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+        disabled={pending || preparing} onChange={async event => {
+          const file = event.target.files?.[0];
+          setError('');
+          setPhoto(null);
+          if (!file) return;
+          setPreparing(true);
+          try { setPhoto(await preparePoster(file)); }
+          catch (problem) { setError(problem.message); }
+          finally { setPreparing(false); }
+        }} /></label>
+      <p className="muted hint">PNG, JPEG oder WebP. Gespeichert wird WebP mit höchstens 600 KB.</p>
+      {preparing && <p role="status">Bild wird vorbereitet …</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      {photo && preview && <figure style={{ margin: 0 }}>
+        <img src={preview} alt="Vorschau des Plakats" style={{ maxWidth: '100%', maxHeight: '18rem', objectFit: 'contain' }} />
+        <figcaption>{Math.ceil(photo.size / 1000)} KB · WebP</figcaption>
+      </figure>}
+      <div className="buttons">
+        <button className="primary" disabled={!photo || pending || preparing}>Plakat hochladen</button>
+        <button type="button" disabled={pending || preparing} onClick={() => {
+          setOpen(false); setPhoto(null); setError('');
+        }}>Abbrechen</button>
+      </div>
+    </form> : <button type="button" disabled={pending} onClick={() => {
+      setSaved(false); setOpen(true);
+    }}>Plakat hinzufügen</button>}
+  </div>;
 }
 
-export async function POST(request, { params }) {
-  if (request.headers.get('origin') !== request.nextUrl.origin) return response({ error: 'Anfrage abgelehnt' }, 403);
-  try {
-    const { action } = await params;
-    const contentType = request.headers.get('content-type') || '';
-    if (action === 'poster-upload') {
-      if (!contentType.startsWith('multipart/form-data;')) return badInput();
-      return await uploadEventPoster(request, contentType);
-    }
-    if (!contentType.startsWith('application/json')) return response({ error: 'Anfrage abgelehnt' }, 403);
-    const content = await request.text();
-    if (content.length > 20000) return badInput();
-    const body = JSON.parse(content);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return badInput();
-    if (action === 'login') {
-      // Supabase and the mail API are capped by timeout. Keep public responses uniform.
-      const fixedDelay = new Promise(resolve => setTimeout(resolve, 1200));
-      let result;
-      try { result = await requestCode(request, body); } catch { result = challengeResponse(); }
-      await fixedDelay;
-      return result;
-    }
-    if (action === 'verify') return await verifyCode(request, body);
-    if (action === 'refresh') return await refresh(request);
-    const token = request.cookies.get(cookieNames.access)?.value;
-    if (action === 'logout') {
-      const refreshToken = request.cookies.get(cookieNames.refresh)?.value;
-      let logoutToken = token;
-      if (!logoutToken && refreshToken) {
-        const { data } = await userClient().auth.refreshSession({ refresh_token: refreshToken });
-        logoutToken = data.session?.access_token;
-      }
-      if (logoutToken) await userClient().auth.admin.signOut(logoutToken, 'local');
-      return Object.values(cookieNames).reduce((result, name) => expire(result, name), neutral());
-    }
-    if (!token) return refused();
-    const client = userClient(token);
-    const auth = await profile(client);
-    if (!auth) return refused();
-    if (action === 'privacy') {
-      checked(await client.rpc('accept_privacy'));
-      return neutral();
-    }
-    if (!auth.privacy_accepted_at) return response({ error: 'Bitte bestätige zuerst den Datenschutzhinweis.' }, 403);
-    return await mutate(client, auth, action, body);
-  } catch (error) {
-    if (error instanceof SyntaxError) return badInput();
-    if (error?.code === 'PGRST301' || error?.code === 'PGRST303') return refused();
-    if (error?.code === '42501') return response({ error: 'Für diese Aktion fehlen dir die Rechte.' }, 403);
-    const message = error?.message || '';
-    if (error?.code === 'P0001' && /^(Maximal 2 Nebenadmins erlaubt|Abstimmung beendet|Zu viele Änderungen|Der Ablaufzeitpunkt|Antworten und Auswahlmodus|Adminrechte|Ungültige Auswahl|Nur eine Antwort|Bitte 2 bis 6|Datenschutzhinweis)/.test(message)) {
-      return response({ error: message }, 400);
-    }
-    if (error?.code === '23514') return response({ error: 'Bitte prüfe Datum, Uhrzeit und die eingegebenen Werte.' }, 400);
-    if (error?.code === '23505') return response({ error: 'Eine dieser Angaben ist bereits vorhanden.' }, 400);
-    return fail();
+function PosterViewer({ file, close }) {
+  const dialog = useRef(null);
+  const viewport = useRef(null);
+  const pointers = useRef(new Map());
+  const anchor = useRef(null);
+  const scale = useRef(1);
+  const imageSize = useRef(null);
+  const [fittedSize, setFittedSize] = useState(null);
+  const [zoom, setZoom] = useState(1);
+
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => { if (element.open) element.close(); };
+  }, []);
+
+  function fitImage() {
+    const surface = viewport.current;
+    const natural = imageSize.current;
+    if (!natural || !surface.clientWidth || !surface.clientHeight) return;
+    const ratio = Math.min(surface.clientWidth / natural.width, surface.clientHeight / natural.height);
+    setFittedSize({ width: natural.width * ratio, height: natural.height * ratio });
   }
+
+  useEffect(() => {
+    const surface = viewport.current;
+    const observer = new ResizeObserver(fitImage);
+    observer.observe(surface);
+    return () => observer.disconnect();
+  }, []);
+
+  function changeZoom(factor, clientX, clientY) {
+    const surface = viewport.current;
+    const rect = surface.getBoundingClientRect();
+    const x = clientX === undefined ? rect.width / 2 : clientX - rect.left;
+    const y = clientY === undefined ? rect.height / 2 : clientY - rect.top;
+    const previous = scale.current;
+    const next = Math.max(1, Math.min(4, previous * factor));
+    if (next === previous) return;
+    const natural = imageSize.current;
+    if (!natural) return;
+    const fit = Math.min(surface.clientWidth / natural.width, surface.clientHeight / natural.height);
+    const origin = (viewportSide, imageSide, zoomLevel) => Math.max(0, (viewportSide - imageSide * fit * zoomLevel) / 2);
+    function scrollAfter(scroll, point, viewportSide, imageSide) {
+      return (scroll + point - origin(viewportSide, imageSide, previous)) * next / previous
+        + origin(viewportSide, imageSide, next) - point;
+    }
+    anchor.current = {
+      left: scrollAfter(surface.scrollLeft, x, surface.clientWidth, natural.width),
+      top: scrollAfter(surface.scrollTop, y, surface.clientHeight, natural.height),
+    };
+    scale.current = next;
+    setZoom(next);
+  }
+
+  useLayoutEffect(() => {
+    if (anchor.current) {
+      viewport.current.scrollTo(anchor.current);
+      anchor.current = null;
+    }
+  }, [zoom]);
+
+  useEffect(() => {
+    const surface = viewport.current;
+    function wheel(event) {
+      event.preventDefault();
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 80 : 1);
+      changeZoom(Math.exp(-Math.max(-120, Math.min(120, delta)) * 0.003), event.clientX, event.clientY);
+    }
+    surface.addEventListener('wheel', wheel, { passive: false });
+    return () => surface.removeEventListener('wheel', wheel);
+  }, []);
+
+  function removePointer(event) {
+    pointers.current.delete(event.pointerId);
+  }
+
+  return <dialog ref={dialog} onClose={close} aria-label={file.title} style={{
+    width: 'min(96vw, 75rem)', maxWidth: 'none', height: '92dvh', maxHeight: 'none',
+    padding: '0.65rem', border: '1px solid #c9d6db', borderRadius: '0.75rem',
+  }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '0.5rem' }}>
+      <div className="buttons">
+        <button type="button" autoFocus onClick={close}>Schließen</button>
+        <button type="button" aria-label="Verkleinern" disabled={zoom <= 1} onClick={() => changeZoom(1 / 1.4)}>−</button>
+        <button type="button" aria-label="Vergrößern" disabled={zoom >= 4} onClick={() => changeZoom(1.4)}>＋</button>
+        <button type="button" aria-label="Zoom zurücksetzen" disabled={zoom === 1} onClick={() => changeZoom(0)}>{Math.round(zoom * 100)} %</button>
+      </div>
+      <div ref={viewport} style={{
+        overflow: 'auto', minHeight: 0, flex: 1, touchAction: 'none', overscrollBehavior: 'contain', background: '#182b3b',
+        cursor: zoom > 1 ? 'grab' : 'default',
+      }} onPointerDown={event => {
+        if (event.button !== 0 || pointers.current.size >= 2) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      }} onPointerMove={event => {
+        const current = pointers.current;
+        const previous = current.get(event.pointerId);
+        if (!previous) return;
+        const next = { x: event.clientX, y: event.clientY };
+        current.set(event.pointerId, next);
+        if (current.size === 2) {
+          const other = [...current.entries()].find(([id]) => id !== event.pointerId)[1];
+          const distanceBefore = Math.hypot(previous.x - other.x, previous.y - other.y);
+          const distanceAfter = Math.hypot(next.x - other.x, next.y - other.y);
+          if (distanceBefore > 0) changeZoom(distanceAfter / distanceBefore, (next.x + other.x) / 2, (next.y + other.y) / 2);
+        } else if (scale.current > 1) {
+          event.currentTarget.scrollBy(previous.x - next.x, previous.y - next.y);
+        }
+      }} onPointerUp={removePointer} onPointerCancel={removePointer} onLostPointerCapture={removePointer}>
+        <div style={{
+          display: 'grid', placeItems: 'center', minWidth: '100%', minHeight: '100%',
+          width: fittedSize ? fittedSize.width * zoom : '100%',
+          height: fittedSize ? fittedSize.height * zoom : '100%',
+        }}>
+          <img src={'/api/attachment?id=' + file.id} alt={file.title} draggable={false} onLoad={event => {
+            const image = event.currentTarget;
+            imageSize.current = { width: image.naturalWidth, height: image.naturalHeight };
+            fitImage();
+          }} style={{
+            display: 'block', maxWidth: 'none', userSelect: 'none', objectFit: 'contain',
+            width: fittedSize ? fittedSize.width * zoom : '100%',
+            height: fittedSize ? fittedSize.height * zoom : '100%',
+          }} />
+        </div>
+      </div>
+    </div>
+  </dialog>;
+}
+
+function Extras({ content, account, pending, perform, reload, event, date }) {
+  const [editing, setEditing] = useState(null);
+  const [poster, setPoster] = useState(null);
+  const admin = account.role !== 'member';
+  return <section className="panel">
+    <h2>Umfragen und Plakate</h2>
+    {!content.polls.length && !content.files.length && <p className="muted">Für diese Auswahl gibt es keine Umfragen oder Plakate.</p>}
+    {content.files.length > 0 && <ul className="files">{content.files.map(file => {
+      const href = '/api/attachment?id=' + file.id;
+      return <li key={file.id}>{file.extension === 'pdf'
+        ? <a href={href} target="_blank" rel="noreferrer">PDF laden · {file.title}</a>
+        : <button type="button" onClick={() => setPoster(file)} style={{ maxWidth: '100%', textAlign: 'left' }}>
+          <img src={href} alt="" loading="lazy" />
+          <span>{file.title} · Vergrößern</span>
+        </button>}</li>;
+    })}</ul>}
+    {poster && <PosterViewer file={poster} close={() => setPoster(null)} />}
+    {event && account.role === 'super_admin' && <PosterUpload eventId={event} pending={pending}
+      perform={perform} reload={reload} />}
+    {content.polls.map(poll => <Poll key={poll.id + ':' + poll.selected.join(',')} poll={poll} admin={admin} pending={pending}
+      perform={perform} reload={reload} edit={setEditing} eventPoll={Boolean(event)} />)}
+    {admin && (editing ? <PollForm key={editing.id || 'new'} poll={editing.id ? editing : null} pending={pending}
+      cancel={() => setEditing(null)} submit={values => perform('poll-save', { ...values, event, date }, async () => {
+        setEditing(null); await reload();
+      })} /> : <button disabled={pending} onClick={() => setEditing({})}>Umfrage erstellen</button>)}
+  </section>;
+}
+
+function ParticipationList({ labels, attendees, names }) {
+  return <ul className="participants">{Object.entries(labels).map(([key, label]) => {
+    const group = attendees.filter(person => person.response === key);
+    return <li key={key}><strong>{label} ({group.length})</strong>
+      {group.length > 0 && <div>{group.map(person => names[person.member_id] || 'Vereinsmitglied').join(', ')}</div>}
+    </li>;
+  })}</ul>;
+}
+
+function LeagueParticipation({ league, event, account, admin, pending, attendees, names, perform, reload }) {
+  const [now, setNow] = useState(Date.now);
+  const [editing, setEditing] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const open = now < Date.parse(league.closesAt);
+  const answer = attendees.find(person => person.member_id === account.member_id)?.response;
+  const labels = { going: league.yes, declined: league.no };
+  const displayLabels = attendees.some(person => person.response === 'maybe')
+    ? { ...labels, maybe: rsvp.maybe } : labels;
+
+  return <section className="panel">
+    <h2>Teilnahme am Ligaspiel</h2>
+    {league.teamName && <p><strong>Mannschaft</strong> {league.teamName}</p>}
+    <p>{open ? 'Antwort möglich bis ' : 'Teilnahmefrist beendet am '}{displayInstant(league.closesAt)}</p>
+    {open && league.mayRespond && <div className="buttons">
+      {Object.entries(labels).map(([key, label]) => <button key={key} type="button"
+        aria-pressed={answer === key} disabled={pending}
+        onClick={() => perform('rsvp', { id: event.id, value: key }, reload)}>{label}</button>)}
+    </div>}
+    {open && !league.mayRespond && <p className="muted">Antworten können die Mitglieder der zugeordneten Mannschaft.</p>}
+    {answer && <p className="muted">Deine Auswahl: {displayLabels[answer]}</p>}
+    <ParticipationList labels={displayLabels} attendees={attendees} names={names} />
+    {admin && open && <div className="subpanel">
+      {editing ? <form onSubmit={submit => {
+        submit.preventDefault();
+        const data = new FormData(submit.currentTarget);
+        try {
+          const closesAt = data.get('closes') ? viennaInstant(data.get('closes')) : null;
+          setError('');
+          perform('league-rsvp-settings', { id: event.id, yes: data.get('yes'), no: data.get('no'), closesAt }, async () => {
+            setEditing(false);
+            await reload();
+          });
+        } catch (problem) { setError(problem.message); }
+      }}>
+        <label>Text für Zusage<input name="yes" defaultValue={league.yes} maxLength={80} required /></label>
+        <label>Text für Absage<input name="no" defaultValue={league.no} maxLength={80} required /></label>
+        <label>Frühere Teilnahmefrist (Wien)<input name="closes" type="datetime-local"
+          defaultValue={event.league_rsvp_deadline ? localDateTime(event.league_rsvp_deadline) : ''}
+          max={localDateTime(event.starts_at)} /></label>
+        <p className="muted hint">Lass das Feld leer, wenn die Frist bis zum Spielbeginn laufen soll.</p>
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="buttons"><button className="primary" disabled={pending}>Teilnahmeoptionen speichern</button>
+          <button type="button" disabled={pending} onClick={() => { setEditing(false); setError(''); }}>Abbrechen</button></div>
+      </form> : <button type="button" disabled={pending} onClick={() => setEditing(true)}>Teilnahmeoptionen bearbeiten</button>}
+    </div>}
+  </section>;
+}
+
+function EventSummary({ event }) {
+  return <>
+      <h1>{event.title}</h1>
+      <p>{displayDay(event.event_date)} · {event.start_time.slice(0, 5)}{eventEndDate(event) === event.event_date
+        ? '–' + event.end_time.slice(0, 5) + ' Uhr'
+        : ' Uhr bis ' + numericDay(eventEndDate(event)) + ' · ' + event.end_time.slice(0, 5) + ' Uhr'}</p>
+      {event.location && <p><strong>Ort</strong> {event.location}</p>}
+      {event.description && <p className="prose">{event.description}</p>}
+  </>;
+}
+
+function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit, goBack }) {
+  const [comment, setComment] = useState(null);
+  const { event, comments, attendees, names, leagueParticipation } = detail;
+  const admin = account.role !== 'member';
+  const mayEdit = admin || mayEditLeague;
+  return <>
+    <button className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
+    <section className="panel">
+      <EventSummary event={event} />
+      <div className="buttons"><button onClick={() => download(event)}>Für meinen Kalender herunterladen</button>
+        {mayEdit && <button onClick={() => edit(event)}>Termin bearbeiten</button>}
+        {admin && <button disabled={pending} className="danger" onClick={() => {
+          if (confirm('Diesen Termin endgültig löschen?')) perform('event-delete', { id: event.id }, goBack);
+        }}>Termin löschen</button>}</div>
+    </section>
+    {leagueParticipation
+      ? <LeagueParticipation league={leagueParticipation} event={event} account={account} admin={admin}
+        pending={pending} attendees={attendees} names={names} perform={perform} reload={reload} />
+      : attendees.length > 0 && <section className="panel"><h2>Bisherige Teilnahme</h2>
+        <ParticipationList labels={rsvp} attendees={attendees} names={names} />
+      </section>}
+    <section className="panel"><h2>Kommentare</h2>
+      {comments.length === 0 && <p className="muted">Es gibt noch keine Kommentare.</p>}
+      {comments.map(item => <article className="subpanel" key={item.id}>
+        <strong>{names[item.created_by] || 'Vereinsmitglied'}</strong>
+        <p className="prose">{item.body}</p>
+        {admin && <div className="buttons">
+          <button onClick={() => setComment(item)}>Bearbeiten</button>
+          <button className="danger" disabled={pending} onClick={() => {
+            if (confirm('Kommentar endgültig löschen?')) perform('comment-delete', { id: item.id }, reload);
+          }}>Löschen</button>
+        </div>}
+      </article>)}
+      {admin && <form key={comment?.id || 'new'} onSubmit={submit => {
+        submit.preventDefault();
+        const form = submit.currentTarget;
+        const text = new FormData(form).get('text');
+        perform('comment-save', { id: comment?.id, event: event.id, text }, async () => {
+          form.reset(); setComment(null); await reload();
+        });
+      }}>
+        <label>{comment ? 'Kommentar bearbeiten' : 'Neuer Kommentar'}<textarea name="text" defaultValue={comment?.body} rows={3} maxLength={4000} required /></label>
+        <div className="buttons"><button disabled={pending} className="primary">Kommentar speichern</button>
+          {comment && <button type="button" onClick={() => setComment(null)}>Abbrechen</button>}</div>
+      </form>}
+    </section>
+    <Extras content={detail} account={account} pending={pending} perform={perform} reload={reload} event={event.id} />
+  </>;
+}
+
+export function ClubApp() {
+  const [settings, setSettings] = useState(initialSettings);
+  const [account, setAccount] = useState(undefined);
+  const [tab, setTab] = useState('Kalender');
+  const [selected, setSelected] = useState(today);
+  const [mode, setMode] = useState('Monat');
+  const [start, end] = period(selected, mode);
+  const [events, setEvents] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [teams, setTeams] = useState([]);
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [detail, setDetail] = useState(null);
+  const [openingEvent, setOpeningEvent] = useState(null);
+  const [form, setForm] = useState(null);
+  const [daily, setDaily] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const mainRef = useRef(null);
+  const detailRequest = useRef(0);
+  const previousEventRange = useRef(null);
+
+  const updateAccount = async () => setAccount(await api('account'));
+  function handleError(problem) {
+    if (problem.status === 401) {
+      detailRequest.current++;
+      setAccount(null); setEvents([]); setDetail(null); setOpeningEvent(null); setForm(null); setDaily(null);
+    }
+    setError(problem.message);
+  }
+
+  useEffect(() => {
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+    api('settings').then(setSettings).catch(handleError);
+    updateAccount().catch(problem => {
+      if (problem.status !== 401) handleError(problem);
+      setAccount(null);
+    });
+  }, []);
+
+  useEffect(() => {
+    function recheck() {
+      if (!account || document.visibilityState !== 'visible') return;
+      updateAccount().catch(handleError);
+    }
+    document.addEventListener('visibilitychange', recheck);
+    return () => document.removeEventListener('visibilitychange', recheck);
+  }, [account]);
+
+  const member = account?.member_id;
+  const privacy = account?.privacy_accepted_at;
+
+  useEffect(() => {
+    if (!member || !privacy) return;
+    let active = true;
+    api('categories').then(data => { if (active) setCategories(data); }).catch(problem => { if (active) handleError(problem); });
+    api('event-team-options').then(data => { if (active) setTeams(data); }).catch(problem => { if (active) handleError(problem); });
+    return () => { active = false; };
+  }, [member, privacy, revision]);
+
+  useEffect(() => {
+    if (!member || !privacy) return;
+    let active = true;
+    setLoading(true);
+    const range = JSON.stringify([member, start, end]);
+    if (previousEventRange.current !== range) setEvents([]);
+    previousEventRange.current = range;
+    api('events', undefined, { start, end }).then(data => { if (active) setEvents(data); })
+      .catch(problem => { if (active) handleError(problem); }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [member, privacy, start, end, revision]);
+
+  useEffect(() => {
+    if (!member || !privacy || tab !== 'Kalender') return;
+    let active = true;
+    setDaily(null);
+    api('day', undefined, { date: selected }).then(data => { if (active) setDaily(data); })
+      .catch(problem => { if (active) handleError(problem); });
+    return () => { active = false; };
+  }, [member, privacy, tab, selected, revision]);
+
+  function back() {
+    detailRequest.current++;
+    setDetail(null); setOpeningEvent(null); setForm(null);
+    setRevision(value => value + 1);
+    mainRef.current?.focus();
+  }
+
+  async function openEvent(id, preview) {
+    const request = ++detailRequest.current;
+    if (preview) {
+      setError('');
+      setOpeningEvent(preview);
+      mainRef.current?.focus();
+    }
+    try {
+      const result = await api('detail', undefined, { id });
+      if (request !== detailRequest.current) return;
+      setDetail(result);
+      setOpeningEvent(null);
+      setForm(null);
+      if (!preview) mainRef.current?.focus();
+    } catch (problem) {
+      if (request !== detailRequest.current) return;
+      setOpeningEvent(null);
+      handleError(problem);
+    }
+  }
+
+  async function perform(action, data, then) {
+    if (pending) return;
+    setPending(true);
+    setError('');
+    try { await api(action, data); if (then) await then(); }
+    catch (problem) { handleError(problem); }
+    finally { setPending(false); }
+  }
+
+  const nav = ['Kalender', 'Termine', ...(account && account.role !== 'member' ? ['Verwaltung'] : [])];
+  const admin = account && account.role !== 'member';
+  const eventCategories = admin ? categories : categories.filter(category => category.captain_editable);
+  const canCreate = admin || (teams.length > 0 && eventCategories.length > 0);
+  const mayEditLeague = Boolean(detail && teams.some(team => team.id === detail.event.team_id) &&
+    categories.some(category => category.id === detail.event.category_id && category.captain_editable));
+  return <>
+    <a className="skip" href="#main">Zum Inhalt</a>
+    <header><div className="header-inner"><Brand settings={settings} />
+      {account && <button className="sign-out" disabled={pending} onClick={() => perform('logout', {}, () => {
+        back(); setAccount(null); setEvents([]); setDaily(null); setTeams([]); setTab('Kalender');
+      })}>Abmelden</button>}</div></header>
+    <main id="main" ref={mainRef} tabIndex={-1}>
+      {error && <p className="error" role="alert">{error}</p>}
+      {account === undefined ? <p role="status">Vereinskalender wird geladen …</p> :
+        account === null ? <Login settings={settings} onLogin={async () => { setError(''); await updateAccount(); }} /> :
+        !privacy ? <section className="panel"><h1>Datenschutzhinweis</h1><PrivacyText settings={settings} />
+          <button className="primary" disabled={pending || !settings.privacy_notice}
+            onClick={() => perform('privacy', {}, updateAccount)}>Ich habe den Datenschutzhinweis zur Kenntnis genommen</button></section> :
+        <>
+          {form ? <section className="panel"><h1>{form.id ? 'Termin bearbeiten' : 'Termin erstellen'}</h1>
+            <EventForm event={form.id ? form : null} day={selected} categories={eventCategories} teams={teams} pending={pending}
+              onCancel={() => setForm(null)} onSave={values => perform('event-save', values, async () => {
+                setSelected(values.event_date); setRevision(value => value + 1); setForm(null);
+                if (values.id) await openEvent(values.id);
+              })} /></section> :
+          openingEvent ? <>
+            <button type="button" className="back" onClick={back}>‹ Zurück zum Kalender</button>
+            <section className="panel"><EventSummary event={openingEvent} /></section>
+            <p className="muted" role="status">Termindetails werden geladen …</p>
+          </> :
+          detail ? <Detail key={detail.event.id} detail={detail} account={account} mayEditLeague={mayEditLeague} pending={pending} perform={perform}
+            reload={() => openEvent(detail.event.id)} edit={setForm} goBack={back} /> :
+          tab === 'Verwaltung' && admin ? <Administration account={account} settings={settings} categories={categories}
+            busy={pending} perform={perform} api={api} newEvent={() => setForm({})} reload={async () => {
+              setSettings(await api('settings')); setRevision(value => value + 1);
+            }} /> :
+          <>
+            <div className="top-actions">{canCreate && <button className="primary" onClick={() => {
+              setError(''); setForm({});
+            }}>{admin ? '+ Termin erstellen' : '+ Ligaspiel erstellen'}</button>}<Install /></div>
+            {loading && <p className="muted" role="status">Termine werden geladen …</p>}
+            <Calendar selected={selected} setSelected={setSelected} mode={mode} setMode={setMode} events={events}
+              categories={categories} openEvent={openEvent} tab={tab} pending={pending || loading}
+              vote={(id, optionId) => perform('vote', { id, options: [optionId] }, () => {
+                setRevision(value => value + 1);
+              })} />
+            {tab === 'Kalender' && daily && <Extras key={selected} content={daily} account={account} pending={pending}
+              perform={perform} reload={() => setRevision(value => value + 1)} date={selected} />}
+          </>}
+        </>}
+    </main>
+    {privacy && <nav aria-label="Hauptnavigation">{nav.map(item => <button key={item} aria-current={tab === item ? 'page' : undefined}
+      onClick={() => { back(); setTab(item); setError(''); }}>{item}</button>)}</nav>}
+  </>;
 }
