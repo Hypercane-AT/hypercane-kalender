@@ -163,19 +163,43 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
   </>;
 }
 
+function eventEndDate(event) {
+  return event.end_date || (
+    event.end_time < event.start_time ? shiftDay(event.event_date, 1) : event.event_date
+  );
+}
+
 function EventForm({ event, day, categories, onSave, onCancel, pending }) {
+  const [startDate, setStartDate] = useState(event?.event_date || day);
+  const [endDate, setEndDate] = useState(event ? eventEndDate(event) : day);
+  const [error, setError] = useState('');
   return <form onSubmit={submit => {
     submit.preventDefault();
     const data = Object.fromEntries(new FormData(submit.currentTarget));
+    if (data.end_date === data.event_date && data.end_time <= data.start_time) {
+      setError('Die Endzeit muss nach dem Beginn liegen. Wähle bei einem Termin über Mitternacht den Folgetag als Bis-Datum.');
+      return;
+    }
+    setError('');
     onSave({ ...data, id: event?.id });
   }}>
     <label>Titel<input name="title" defaultValue={event?.title} maxLength={160} required autoFocus /></label>
     <label>Kategorie<select name="category_id" defaultValue={event?.category_id} required>
       {categories.map(category => <option value={category.id} key={category.id}>{category.name}</option>)}</select></label>
-    <label>Datum<input name="event_date" type="date" defaultValue={event?.event_date || day} required /></label>
+    <div className="columns">
+      <label>Von-Datum<input name="event_date" type="date" value={startDate} required
+        onChange={change => {
+          const nextDate = change.target.value;
+          if (endDate === startDate || (nextDate && endDate < nextDate)) setEndDate(nextDate);
+          setStartDate(nextDate);
+          setError('');
+        }} /></label>
+      <label>Bis-Datum<input name="end_date" type="date" value={endDate} min={startDate} required
+        onChange={change => { setEndDate(change.target.value); setError(''); }} /></label>
+    </div>
     <div className="columns"><label>Beginn<input name="start_time" type="time" defaultValue={event?.start_time.slice(0, 5) || '18:00'} required /></label>
       <label>Ende<input name="end_time" type="time" defaultValue={event?.end_time.slice(0, 5) || '20:00'} required /></label></div>
-    <p className="muted hint">Eine frühere Endzeit gilt für den Folgetag.</p>
+    {error && <p className="error" role="alert">{error}</p>}
     <label>Ort<input name="location" defaultValue={event?.location} maxLength={240} /></label>
     <label>Beschreibung<textarea name="description" rows={4} defaultValue={event?.description} maxLength={10000} /></label>
     <div className="buttons"><button className="primary" disabled={pending || !categories.length}>Termin speichern</button>
@@ -283,7 +307,9 @@ function Detail({ detail, account, pending, perform, reload, edit, goBack }) {
     <button className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
     <section className="panel">
       <h1>{event.title}</h1>
-      <p>{displayDay(event.event_date)} · {event.start_time.slice(0, 5)}–{event.end_time.slice(0, 5)} Uhr{event.end_time < event.start_time ? ' (Ende am Folgetag)' : ''}</p>
+      <p>{displayDay(event.event_date)} · {event.start_time.slice(0, 5)}{eventEndDate(event) === event.event_date
+        ? '–' + event.end_time.slice(0, 5) + ' Uhr'
+        : ' Uhr bis ' + numericDay(eventEndDate(event)) + ' · ' + event.end_time.slice(0, 5) + ' Uhr'}</p>
       {event.location && <p><strong>Ort</strong> {event.location}</p>}
       {event.description && <p className="prose">{event.description}</p>}
       <div className="buttons"><button onClick={() => download(event)}>Als .ics speichern</button>
