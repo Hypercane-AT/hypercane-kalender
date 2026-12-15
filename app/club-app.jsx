@@ -750,6 +750,30 @@ function InlineEvent({ event, category, account, pending, perform, reload, revis
   </article>;
 }
 
+function TeamDirectory({ revision, goBack }) {
+  const { data: teams, error, retry } = useCalendarContent('team-directory', null, revision);
+  return <>
+    <button type="button" className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
+    <section className="panel" aria-labelledby="team-directory-title">
+      <h1 id="team-directory-title">Mannschaften</h1>
+      {error ? <div role="alert">
+        <p>Die Mannschaften konnten nicht geladen werden.</p>
+        <button type="button" onClick={retry}>Erneut laden</button>
+      </div> : !teams ? <p role="status">Mannschaften werden geladen …</p>
+        : teams.length === 0 && <p>Es sind noch keine Mannschaften eingetragen.</p>}
+      {teams?.map(team => <article key={team.id} className="subpanel">
+        <h2>{team.name}</h2>
+        <p><strong>Kapitän</strong> · {team.captain ?? 'Nicht besetzt'}</p>
+        <p><strong>Stellvertretung</strong> · {team.deputy ?? 'Nicht besetzt'}</p>
+        <h3>Spieler ({team.players.length})</h3>
+        {team.players.length > 0
+          ? <ul>{team.players.map(player => <li key={player.id}>{player.name}</li>)}</ul>
+          : <p className="muted">Noch keine Spieler zugeordnet.</p>}
+      </article>)}
+    </section>
+  </>;
+}
+
 function UpcomingEvents({ revision, openEvent }) {
   const { data, error, retry } = useCalendarContent('upcoming-events', null, revision);
   return <section className="panel"><h1>Kommende Termine</h1>
@@ -960,8 +984,13 @@ export function ClubApp() {
               setSettings(await api('settings')); setRevision(value => value + 1);
             }} /> :
           tab === 'Termine' ? <UpcomingEvents revision={revision} openEvent={openEvent} /> :
+          tab === 'Mannschaften' ? <TeamDirectory revision={revision} goBack={() => {
+            back(); setTab('Kalender'); setError('');
+          }} /> :
           <>
-            <div className="top-actions">{canCreate && <button className="primary" onClick={() => {
+            <div className="top-actions">
+              <button type="button" onClick={() => { back(); setTab('Mannschaften'); setError(''); }}>Mannschaften</button>
+              {canCreate && <button className="primary" onClick={() => {
               setError(''); setForm({});
             }}>{admin ? '+ Termin erstellen' : '+ Ligaspiel erstellen'}</button>}<Install /></div>
             {loading && <p className="muted" role="status">Termine werden geladen …</p>}
