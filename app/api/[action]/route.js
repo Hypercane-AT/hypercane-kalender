@@ -166,18 +166,17 @@ async function readEvents(client, start, end) {
 async function eventDetail(client, auth, id) {
   const results = await Promise.all([
     client.from('events').select('*').eq('id', id).maybeSingle(),
-    client.from('event_comments').select('*').eq('event_id', id).order('created_at'),
     client.from('event_rsvps').select('member_id,response').eq('event_id', id),
     client.from('member_public_profiles').select('id,name').limit(1000),
   ]);
-  const [event, comments, attendees, users] = results.map(checked);
+  const [event, attendees, users] = results.map(checked);
   if (!event) return response({ error: 'Dieser Termin ist nicht mehr verfügbar.' }, 404);
   const names = Object.fromEntries(users.map(user => [user.id, user.name]));
   const [content, leagueParticipation] = await Promise.all([
     dayContent(client, auth, 'event_id', id),
     readLeagueParticipation(client, auth, event),
   ]);
-  return response({ event, comments, attendees, names, leagueParticipation, ...content });
+  return response({ event, attendees, names, leagueParticipation, ...content, comments: [] });
 }
 
 async function readLeagueParticipation(client, auth, event) {
@@ -434,16 +433,12 @@ async function mutate(client, auth, action, body) {
     }
     return neutral();
   }
-  if (action === 'comment-save' && text(body.text, 4000, true) && uuid(body.event)) {
-    if (body.id && !uuid(body.id)) return badInput();
-    const operation = body.id ? client.from('event_comments').update({ body: body.text.trim() }).eq('id', body.id)
-      : client.from('event_comments').insert({ event_id: body.event, body: body.text.trim() });
-    const row = checked(await operation.select('id').maybeSingle());
-    return row ? neutral() : response({ error: 'Kommentar konnte nicht gespeichert werden.' }, 403);
-  }
-  if (action === 'comment-delete' && uuid(body.id)) {
-    const row = checked(await client.from('event_comments').delete().eq('id', body.id).select('id').maybeSingle());
-    return row ? neutral() : response({ error: 'Kommentar konnte nicht gelöscht werden.' }, 403);
+  if (action === 'rsvp-withdraw') {
+    if (!uuid(body.id)) return badInput();
+    const result = await client.rpc('withdraw_league_rsvp', { target_event: body.id });
+    if (result.error?.code === 'P0001') return response({ error: result.error.message }, 403);
+    checked(result);
+    return neutral();
   }
   if (action === 'poll-calendar') {
     if (auth.role !== 'super_admin' && auth.role !== 'co_admin') {
