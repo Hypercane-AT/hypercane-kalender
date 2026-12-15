@@ -240,6 +240,43 @@ async function asset(client, action, id) {
   } });
 }
 
+async function teamDirectory(client) {
+  // The management roster may be restricted by RLS. Only this authenticated
+  // read endpoint uses server access to the assignments.
+  const roster = adminClient();
+  const teams = [];
+  const pageSize = 100;
+  for (let offset = 0; ; offset += pageSize) {
+    const page = checked(await roster.from('teams')
+      .select('id,name,captain_id,deputy_captain_id,team_members(member_id)')
+      .order('name').order('id').range(offset, offset + pageSize - 1));
+    teams.push(...page);
+    if (page.length < pageSize) break;
+  }
+
+  const memberIds = [...new Set(teams.flatMap(team => [
+    team.captain_id, team.deputy_captain_id, ...team.team_members.map(player => player.member_id),
+  ]).filter(Boolean))];
+  const names = new Map();
+  for (let offset = 0; offset < memberIds.length; offset += pageSize) {
+    const profiles = checked(await client.from('member_public_profiles').select('id,name')
+      .in('id', memberIds.slice(offset, offset + pageSize)));
+    for (const profile of profiles) names.set(profile.id, profile.name);
+  }
+
+  const byName = new Intl.Collator('de-AT');
+  return teams.sort((a, b) => byName.compare(a.name, b.name)).map(team => ({
+    id: team.id,
+    name: team.name,
+    captain: names.get(team.captain_id) ?? null,
+    deputy: names.get(team.deputy_captain_id) ?? null,
+    players: team.team_members
+      .map(player => ({ id: player.member_id, name: names.get(player.member_id) }))
+      .filter(player => player.name)
+      .sort((a, b) => byName.compare(a.name, b.name)),
+  }));
+}
+
 export async function GET(request, { params }) {
   try {
     const { action } = await params;
@@ -261,6 +298,7 @@ export async function GET(request, { params }) {
       }
       return response(checked(await teams.order('name').order('id')));
     }
+    if (action === 'team-directory') return response(await teamDirectory(client));
     if (action === 'teams') {
       if (auth.role !== 'super_admin') {
         return response({ error: 'Nur der Hauptadmin darf Mannschaften verwalten.' }, 403);
