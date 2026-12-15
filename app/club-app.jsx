@@ -155,7 +155,7 @@ function CalendarPoll({ poll, pending, vote }) {
   </div>;
 }
 
-function Calendar({ selected, setSelected, mode, setMode, events, categories, openEvent, tab, pending, vote }) {
+function Calendar({ selected, setSelected, mode, setMode, events, categories, openEvent, account, pending, vote, perform, reload, revision, mayManage, loading }) {
   const current = today();
   const [start, end] = period(selected, mode);
   const annualHolidays = { ...holidays(Number(start.slice(0, 4))), ...holidays(Number(end.slice(0, 4))) };
@@ -171,11 +171,11 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
   const gridStart = mode === 'Monat' ? period(start, 'Woche')[0] : start;
   const gridDays = mode === 'Monat' ? Array.from({ length: 42 }, (_, index) => shiftDay(gridStart, index)) :
     mode === 'Woche' ? Array.from({ length: 7 }, (_, index) => shiftDay(start, index)) : [];
-  const visibleEvents = tab === 'Termine' ? events : eventsOn(selected);
+  const visibleEvents = eventsOn(selected);
   const canStepBack = Number(selected.slice(0, 4)) > 1 || selected > '0001-01-07';
   const canStepForward = Number(selected.slice(0, 4)) < 9998;
   return <>
-    <section className="panel calendar"><h1>{tab}</h1>
+    <section className="panel calendar"><h1>Kalender</h1>
       <div className="segmented" aria-label="Kalenderansicht">{modes.map(item => <button key={item} type="button"
         aria-pressed={mode === item} onClick={() => setMode(item)}>{item}</button>)}</div>
       <div className="toolbar">
@@ -184,7 +184,7 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
         <button onClick={() => step(1)} disabled={!canStepForward} aria-label="Nächster Zeitraum">›</button>
         <button onClick={() => setSelected(current)}>Heute</button>
       </div>
-      {tab === 'Kalender' && gridDays.length > 0 && <div className="month-grid">
+      {gridDays.length > 0 && <div className="month-grid">
         {['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'].map(weekday => <div className="weekday" key={weekday}>{weekday}</div>)}
         {gridDays.map(day => {
           const items = day < start || day >= end ? [] : eventsOn(day);
@@ -199,33 +199,26 @@ function Calendar({ selected, setSelected, mode, setMode, events, categories, op
         </button>;
         })}
       </div>}
-      {tab === 'Kalender' && mode === 'Jahr' && <div className="year-grid">{Array.from({ length: 12 }, (_, index) => {
+      {mode === 'Jahr' && <div className="year-grid">{Array.from({ length: 12 }, (_, index) => {
         const month = shiftMonth(start, index);
         const nextMonth = shiftMonth(month, 1);
         const amount = events.filter(event => event.event_date < nextMonth && lastDays.get(event.id) >= month).length;
         return <button key={month} onClick={() => { setSelected(month); setMode('Monat'); }}>{displayMonth(month)} <small>{amount}</small></button>;
       })}</div>}
-      {tab === 'Kalender' && annualHolidays[selected] && <p className="holiday-name">{annualHolidays[selected]}</p>}
-      {tab === 'Kalender' && Object.entries(annualHolidays).some(([day]) => day >= start && day < end) &&
+      {annualHolidays[selected] && <p className="holiday-name">{annualHolidays[selected]}</p>}
+      {Object.entries(annualHolidays).some(([day]) => day >= start && day < end) &&
         <details className="install"><summary>Feiertage im Zeitraum</summary><ul className="holiday-list">
           {Object.entries(annualHolidays).filter(([day]) => day >= start && day < end).sort(([a], [b]) => a.localeCompare(b))
             .map(([day, name]) => <li key={day}>{numericDay(day)} · {name}</li>)}</ul></details>}
     </section>
     <section className="panel">
-      <h2>{tab === 'Termine' ? 'Termine im Zeitraum' : displayDay(selected)}</h2>
-      {!visibleEvents.length && <p className="muted">Für diese Auswahl sind keine Termine eingetragen.</p>}
-      <ul className="event-list">{visibleEvents.map(event => {
-        const category = categoriesById.get(event.category_id);
-        const endDate = eventEndDate(event);
-        return <li key={event.id}><button className="event-card" onClick={() => openEvent(event.id, event)}>
-          <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr{endDate !== event.event_date
-            ? ' bis ' + numericDay(endDate) + ' · ' + event.end_time.slice(0, 5) + ' Uhr' : ''}{event.location ? ' · ' + event.location : ''}</span></span>
-          {category && <span className="category"><span className="dot" style={{ background: category.color }} />{category.name}</span>}
-        </button>
-          {event.calendarPoll && <CalendarPoll key={event.calendarPoll.id} poll={event.calendarPoll}
-            pending={pending} vote={vote} />}
-        </li>;
-      })}</ul>
+      <h2>{displayDay(selected)}</h2>
+      {!loading && !visibleEvents.length && <p className="muted">Für diesen Tag sind keine Termine eingetragen.</p>}
+      <ul className="event-list">{visibleEvents.map(event => <li key={event.id}>
+        <InlineEvent event={event} category={categoriesById.get(event.category_id)} account={account}
+          pending={pending} perform={perform} reload={reload} revision={revision} vote={vote}
+          manage={mayManage(event) ? () => openEvent(event.id, event) : null} />
+      </li>)}</ul>
     </section>
   </>;
 }
@@ -619,12 +612,12 @@ function PosterViewer({ file, close }) {
   </dialog>;
 }
 
-function Extras({ content, account, pending, perform, reload, event, date }) {
+function Extras({ content, account, pending, perform, reload, event, date, readOnly = false }) {
   const [editing, setEditing] = useState(null);
   const [poster, setPoster] = useState(null);
-  const admin = account.role !== 'member';
-  return <section className="panel" aria-label={event ? "Umfragen und Plakate" : undefined}>
-    {!event && <h2>Umfragen und Plakate</h2>}
+  const admin = !readOnly && isAdmin(account);
+  if (!admin && !content.polls.length && !content.files.length) return null;
+  return <section className="panel" aria-label="Umfragen und Plakate">
     {!content.polls.length && !content.files.length && <p className="muted">Für diese Auswahl gibt es keine Umfragen oder Plakate.</p>}
     {content.files.length > 0 && <ul className="files">{content.files.map(file => {
       const href = '/api/attachment?id=' + file.id;
@@ -643,7 +636,7 @@ function Extras({ content, account, pending, perform, reload, event, date }) {
         </button>}</li>;
     })}</ul>}
     {poster && <PosterViewer file={poster} close={() => setPoster(null)} />}
-    {event && account.role === 'super_admin' && <PosterUpload eventId={event} pending={pending}
+    {!readOnly && event && account.role === 'super_admin' && <PosterUpload eventId={event} pending={pending}
       perform={perform} reload={reload} />}
     {content.polls.map(poll => <Poll key={poll.id + ':' + poll.selected.join(',')} poll={poll} admin={admin} pending={pending}
       perform={perform} reload={reload} edit={setEditing} eventPoll={Boolean(event)} />)}
@@ -717,9 +710,72 @@ function LeagueParticipation({ league, event, account, admin, pending, attendees
   </section>;
 }
 
-function EventSummary({ event }) {
+function isAdmin(account) {
+  return account?.role === 'super_admin' || account?.role === 'co_admin';
+}
+
+function useCalendarContent(action, eventId, revision) {
+  const [result, setResult] = useState({ data: null, error: '' });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setResult(previous => ({ ...previous, error: '' }));
+    api(action, undefined, eventId ? { id: eventId } : undefined)
+      .then(data => { if (active) setResult({ data, error: '' }); })
+      .catch(error => { if (active) setResult(previous => ({ ...previous, error: error.message })); });
+    return () => { active = false; };
+  }, [action, eventId, revision, attempt]);
+  return { ...result, retry: () => setAttempt(value => value + 1) };
+}
+
+function InlineEvent({ event, category, account, pending, perform, reload, revision, vote, manage }) {
+  const { data, error, retry } = useCalendarContent('detail', event.id, revision);
+  return <article className="subpanel">
+    <EventSummary event={event} heading="h3" />
+    {category && <p className="category"><span className="dot" style={{ background: category.color }} />{category.name}</p>}
+    {event.calendarPoll && <CalendarPoll key={event.calendarPoll.id} poll={event.calendarPoll} pending={pending} vote={vote} />}
+    {error ? <div role="alert"><p>{error}</p><button type="button" onClick={retry}>Erneut laden</button></div>
+      : !data && <p className="muted" role="status">Weitere Termininfos werden geladen …</p>}
+    {data && <>
+      {data.leagueParticipation
+        ? <LeagueParticipation league={data.leagueParticipation} event={data.event} account={account} admin={false}
+          pending={pending} attendees={data.attendees} names={data.names} perform={perform} reload={reload} />
+        : data.attendees.length > 0 && <section><h4>Bisherige Teilnahme</h4>
+          <ParticipationList labels={rsvp} attendees={data.attendees} names={data.names} />
+        </section>}
+      <Extras content={{ ...data, polls: data.polls.filter(poll => poll.id !== event.calendarPoll?.id) }}
+        account={account} pending={pending} perform={perform} reload={reload} event={event.id} readOnly />
+      <section><h4>Kommentare</h4>
+        {!data.comments.length && <p className="muted">Es gibt noch keine Kommentare.</p>}
+        {data.comments.map(item => <article key={item.id}>
+          <strong>{data.names[item.created_by] || 'Vereinsmitglied'}</strong>
+          <p className="prose">{item.body}</p>
+        </article>)}
+      </section>
+    </>}
+    {manage && <button type="button" onClick={manage}>Termin verwalten</button>}
+  </article>;
+}
+
+function UpcomingEvents({ revision, openEvent }) {
+  const { data, error, retry } = useCalendarContent('upcoming-events', null, revision);
+  return <section className="panel"><h1>Kommende Termine</h1>
+    {error ? <div role="alert"><p>{error}</p><button type="button" onClick={retry}>Erneut laden</button></div>
+      : !data && <p role="status">Termine werden geladen …</p>}
+    {data?.length === 0 && <p className="muted">Es sind keine kommenden Termine eingetragen.</p>}
+    {data?.length > 0 && <ul className="event-list">{data.map(event => <li key={event.id}>
+      <button type="button" className="event-card" onClick={() => openEvent(event.id, event)}>
+        <span><strong>{event.title}</strong><span>{numericDay(event.event_date)} · {event.start_time.slice(0, 5)} Uhr
+          {eventEndDate(event) !== event.event_date && ' bis ' + numericDay(eventEndDate(event))}
+          {event.location && ' · ' + event.location}</span></span>
+      </button>
+    </li>)}</ul>}
+  </section>;
+}
+
+function EventSummary({ event, heading: Heading = 'h1' }) {
   return <>
-      <h1>{event.title}</h1>
+      <Heading>{event.title}</Heading>
       <p>{displayDay(event.event_date)} · {event.start_time.slice(0, 5)}{eventEndDate(event) === event.event_date
         ? '–' + event.end_time.slice(0, 5) + ' Uhr'
         : ' Uhr bis ' + numericDay(eventEndDate(event)) + ' · ' + event.end_time.slice(0, 5) + ' Uhr'}</p>
@@ -728,13 +784,13 @@ function EventSummary({ event }) {
   </>;
 }
 
-function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit, goBack }) {
+function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit, goBack, fromUpcoming }) {
   const [comment, setComment] = useState(null);
   const { event, comments, attendees, names, leagueParticipation } = detail;
   const admin = account.role !== 'member';
   const mayEdit = admin || mayEditLeague;
   return <>
-    <button className="back" onClick={goBack}>‹ Zurück zum Kalender</button>
+    <button className="back" onClick={goBack}>{fromUpcoming ? '‹ Zurück zu den Terminen' : '‹ Zurück zum Kalender'}</button>
     <section className="panel">
       <EventSummary event={event} />
       <div className="buttons"><button onClick={() => download(event)}>Für meinen Kalender herunterladen</button>
@@ -896,12 +952,14 @@ export function ClubApp() {
     finally { setPending(false); }
   }
 
-  const nav = ['Kalender', 'Termine', ...(account && account.role !== 'member' ? ['Verwaltung'] : [])];
-  const admin = account && account.role !== 'member';
+  const admin = isAdmin(account);
+  const nav = ['Kalender', 'Termine', ...(admin ? ['Verwaltung'] : [])];
   const eventCategories = admin ? categories : categories.filter(category => category.captain_editable);
   const canCreate = admin || (teams.length > 0 && eventCategories.length > 0);
-  const mayEditLeague = Boolean(detail && teams.some(team => team.id === detail.event.team_id) &&
-    categories.some(category => category.id === detail.event.category_id && category.captain_editable));
+  const canEditLeague = event => teams.some(team => team.id === event.team_id) &&
+    categories.some(category => category.id === event.category_id && category.captain_editable);
+  const mayEditLeague = Boolean(detail && canEditLeague(detail.event));
+  const reload = () => setRevision(value => value + 1);
   return <>
     <a className="skip" href="#main">Zum Inhalt</a>
     <header><div className="header-inner"><Brand settings={settings} />
@@ -923,26 +981,26 @@ export function ClubApp() {
                 if (values.id) await openEvent(values.id);
               })} /></section> :
           openingEvent ? <>
-            <button type="button" className="back" onClick={back}>‹ Zurück zum Kalender</button>
+            <button type="button" className="back" onClick={back}>{tab === 'Termine' ? '‹ Zurück zu den Terminen' : '‹ Zurück zum Kalender'}</button>
             <section className="panel"><EventSummary event={openingEvent} /></section>
             <p className="muted" role="status">Termindetails werden geladen …</p>
           </> :
           detail ? <Detail key={detail.event.id} detail={detail} account={account} mayEditLeague={mayEditLeague} pending={pending} perform={perform}
-            reload={() => openEvent(detail.event.id)} edit={setForm} goBack={back} /> :
+            reload={() => openEvent(detail.event.id)} edit={setForm} goBack={back} fromUpcoming={tab === 'Termine'} /> :
           tab === 'Verwaltung' && admin ? <Administration account={account} settings={settings} categories={categories}
             busy={pending} perform={perform} api={api} newEvent={() => setForm({})} reload={async () => {
               setSettings(await api('settings')); setRevision(value => value + 1);
             }} /> :
+          tab === 'Termine' ? <UpcomingEvents revision={revision} openEvent={openEvent} /> :
           <>
             <div className="top-actions">{canCreate && <button className="primary" onClick={() => {
               setError(''); setForm({});
             }}>{admin ? '+ Termin erstellen' : '+ Ligaspiel erstellen'}</button>}<Install /></div>
             {loading && <p className="muted" role="status">Termine werden geladen …</p>}
             <Calendar selected={selected} setSelected={setSelected} mode={mode} setMode={setMode} events={events}
-              categories={categories} openEvent={openEvent} tab={tab} pending={pending || loading}
-              vote={(id, optionId) => perform('vote', { id, options: [optionId] }, () => {
-                setRevision(value => value + 1);
-              })} />
+              categories={categories} openEvent={openEvent} account={account} pending={pending || loading} loading={loading}
+              mayManage={event => admin || canEditLeague(event)} perform={perform} reload={reload} revision={revision}
+              vote={(id, optionId) => perform('vote', { id, options: [optionId] }, reload)} />
             {tab === 'Kalender' && daily && <Extras key={selected} content={daily} account={account} pending={pending}
               perform={perform} reload={() => setRevision(value => value + 1)} date={selected} />}
           </>}
