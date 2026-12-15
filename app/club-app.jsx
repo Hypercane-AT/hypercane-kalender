@@ -623,16 +623,23 @@ function Extras({ content, account, pending, perform, reload, event, date }) {
   const [editing, setEditing] = useState(null);
   const [poster, setPoster] = useState(null);
   const admin = account.role !== 'member';
-  return <section className="panel">
-    <h2>Umfragen und Plakate</h2>
+  return <section className="panel" aria-label={event ? "Umfragen und Plakate" : undefined}>
+    {!event && <h2>Umfragen und Plakate</h2>}
     {!content.polls.length && !content.files.length && <p className="muted">Für diese Auswahl gibt es keine Umfragen oder Plakate.</p>}
     {content.files.length > 0 && <ul className="files">{content.files.map(file => {
       const href = '/api/attachment?id=' + file.id;
       return <li key={file.id}>{file.extension === 'pdf'
         ? <a href={href} target="_blank" rel="noreferrer">PDF laden · {file.title}</a>
-        : <button type="button" onClick={() => setPoster(file)} style={{ maxWidth: '100%', textAlign: 'left' }}>
-          <img src={href} alt="" loading="lazy" />
-          <span>{file.title} · Vergrößern</span>
+        : <button type="button" onClick={() => setPoster(file)}
+          aria-label={'Plakat öffnen: ' + file.title}
+          style={{
+            display: 'inline-flex', verticalAlign: 'top', maxWidth: '100%', padding: 0,
+            border: 0, background: 'transparent', cursor: 'zoom-in',
+          }}>
+          <img src={href} alt="" loading="lazy" style={{
+            width: 'auto', height: 'auto', borderRadius: 'inherit',
+            boxShadow: 'inset 0 0 0 1px #c9d6db, 0 0 0 1px #c9d6db',
+          }} />
         </button>}</li>;
     })}</ul>}
     {poster && <PosterViewer file={poster} close={() => setPoster(null)} />}
