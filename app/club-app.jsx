@@ -148,9 +148,7 @@ function CalendarPoll({ poll, pending, vote }) {
         {option.selected ? ' (deine Stimme)' : ''}</li>)}
     </ul> : <div className="buttons" role="group" aria-label="Antwort auswählen">
       {options.map(option => <button key={option.id} type="button" aria-pressed={option.selected}
-        disabled={pending} onClick={() => {
-          if (!option.selected) vote(poll.id, option.id);
-        }}>{option.label} · {option.votes}</button>)}
+        disabled={pending} onClick={() => vote(poll.id, option.selected ? [] : [option.id])}>{option.label} · {option.votes}</button>)}
     </div>}
   </div>;
 }
@@ -678,7 +676,9 @@ function LeagueParticipation({ league, event, account, admin, pending, attendees
     {open && league.mayRespond && <div className="buttons">
       {Object.entries(labels).map(([key, label]) => <button key={key} type="button"
         aria-pressed={answer === key} disabled={pending}
-        onClick={() => perform('rsvp', { id: event.id, value: key }, reload)}>{label}</button>)}
+        onClick={() => answer === key
+          ? perform('rsvp-withdraw', { id: event.id }, reload)
+          : perform('rsvp', { id: event.id, value: key }, reload)}>{label}</button>)}
     </div>}
     {open && !league.mayRespond && <p className="muted">Antworten können die Mitglieder der zugeordneten Mannschaft.</p>}
     {answer && <p className="muted">Deine Auswahl: {displayLabels[answer]}</p>}
@@ -745,13 +745,6 @@ function InlineEvent({ event, category, account, pending, perform, reload, revis
         </section>}
       <Extras content={{ ...data, polls: data.polls.filter(poll => poll.id !== event.calendarPoll?.id) }}
         account={account} pending={pending} perform={perform} reload={reload} event={event.id} readOnly />
-      <section><h4>Kommentare</h4>
-        {!data.comments.length && <p className="muted">Es gibt noch keine Kommentare.</p>}
-        {data.comments.map(item => <article key={item.id}>
-          <strong>{data.names[item.created_by] || 'Vereinsmitglied'}</strong>
-          <p className="prose">{item.body}</p>
-        </article>)}
-      </section>
     </>}
     {manage && <button type="button" onClick={manage}>Termin verwalten</button>}
   </article>;
@@ -785,17 +778,17 @@ function EventSummary({ event, heading: Heading = 'h1' }) {
 }
 
 function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit, goBack, fromUpcoming }) {
-  const [comment, setComment] = useState(null);
-  const { event, comments, attendees, names, leagueParticipation } = detail;
+  const { event, attendees, names, leagueParticipation } = detail;
   const admin = account.role !== 'member';
   const mayEdit = admin || mayEditLeague;
+  const mayDelete = admin || (mayEditLeague && event.created_by === account.member_id);
   return <>
     <button className="back" onClick={goBack}>{fromUpcoming ? '‹ Zurück zu den Terminen' : '‹ Zurück zum Kalender'}</button>
     <section className="panel">
       <EventSummary event={event} />
       <div className="buttons"><button onClick={() => download(event)}>Für meinen Kalender herunterladen</button>
         {mayEdit && <button onClick={() => edit(event)}>Termin bearbeiten</button>}
-        {admin && <button disabled={pending} className="danger" onClick={() => {
+        {mayDelete && <button disabled={pending} className="danger" onClick={() => {
           if (confirm('Diesen Termin endgültig löschen?')) perform('event-delete', { id: event.id }, goBack);
         }}>Termin löschen</button>}</div>
     </section>
@@ -805,31 +798,6 @@ function Detail({ detail, account, mayEditLeague, pending, perform, reload, edit
       : attendees.length > 0 && <section className="panel"><h2>Bisherige Teilnahme</h2>
         <ParticipationList labels={rsvp} attendees={attendees} names={names} />
       </section>}
-    <section className="panel"><h2>Kommentare</h2>
-      {comments.length === 0 && <p className="muted">Es gibt noch keine Kommentare.</p>}
-      {comments.map(item => <article className="subpanel" key={item.id}>
-        <strong>{names[item.created_by] || 'Vereinsmitglied'}</strong>
-        <p className="prose">{item.body}</p>
-        {admin && <div className="buttons">
-          <button onClick={() => setComment(item)}>Bearbeiten</button>
-          <button className="danger" disabled={pending} onClick={() => {
-            if (confirm('Kommentar endgültig löschen?')) perform('comment-delete', { id: item.id }, reload);
-          }}>Löschen</button>
-        </div>}
-      </article>)}
-      {admin && <form key={comment?.id || 'new'} onSubmit={submit => {
-        submit.preventDefault();
-        const form = submit.currentTarget;
-        const text = new FormData(form).get('text');
-        perform('comment-save', { id: comment?.id, event: event.id, text }, async () => {
-          form.reset(); setComment(null); await reload();
-        });
-      }}>
-        <label>{comment ? 'Kommentar bearbeiten' : 'Neuer Kommentar'}<textarea name="text" defaultValue={comment?.body} rows={3} maxLength={4000} required /></label>
-        <div className="buttons"><button disabled={pending} className="primary">Kommentar speichern</button>
-          {comment && <button type="button" onClick={() => setComment(null)}>Abbrechen</button>}</div>
-      </form>}
-    </section>
     <Extras content={detail} account={account} pending={pending} perform={perform} reload={reload} event={event.id} />
   </>;
 }
@@ -1000,7 +968,7 @@ export function ClubApp() {
             <Calendar selected={selected} setSelected={setSelected} mode={mode} setMode={setMode} events={events}
               categories={categories} openEvent={openEvent} account={account} pending={pending || loading} loading={loading}
               mayManage={event => admin || canEditLeague(event)} perform={perform} reload={reload} revision={revision}
-              vote={(id, optionId) => perform('vote', { id, options: [optionId] }, reload)} />
+              vote={(id, options) => perform('vote', { id, options }, reload)} />
             {tab === 'Kalender' && daily && <Extras key={selected} content={daily} account={account} pending={pending}
               perform={perform} reload={() => setRevision(value => value + 1)} date={selected} />}
           </>}
