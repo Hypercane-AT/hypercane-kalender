@@ -98,18 +98,22 @@ async function refresh(request) {
   return saveSession(neutral(), data.session);
 }
 
+async function listEvents(client, endsAfter, beforeDate) {
+  const events = [];
+  for (let offset = 0; ; offset += 400) {
+    let query = client.from('events').select('*').gt('ends_at', endsAfter);
+    if (beforeDate) query = query.lt('event_date', beforeDate);
+    const page = checked(await query.order('event_date').order('start_time').order('id').range(offset, offset + 399));
+    events.push(...page);
+    if (page.length < 400) return events;
+  }
+}
+
 async function readEvents(client, start, end) {
   const low = Date.parse(start);
   const high = Date.parse(end);
   if (!day(start) || !day(end) || high <= low || high - low > 367 * 86400000) return badInput();
-  const events = [];
-  for (let offset = 0; ; offset += 400) {
-    const page = checked(await client.from('events').select('*').lt('event_date', end)
-      .gt('ends_at', start + ' 00:00:00 Europe/Vienna')
-      .order('event_date').order('start_time').order('id').range(offset, offset + 399));
-    events.push(...page);
-    if (page.length < 400) break;
-  }
+  const events = await listEvents(client, start + ' 00:00:00 Europe/Vienna', end);
   const pollRequests = [];
   const leagueCountRequests = [];
   for (let offset = 0; offset < events.length; offset += 400) {
@@ -160,15 +164,15 @@ async function readEvents(client, start, end) {
 }
 
 async function eventDetail(client, auth, id) {
-  const users = await client.from('member_public_profiles').select('id,name').limit(1000);
   const results = await Promise.all([
     client.from('events').select('*').eq('id', id).maybeSingle(),
     client.from('event_comments').select('*').eq('event_id', id).order('created_at'),
     client.from('event_rsvps').select('member_id,response').eq('event_id', id),
+    client.from('member_public_profiles').select('id,name').limit(1000),
   ]);
-  const [event, comments, attendees] = results.map(checked);
+  const [event, comments, attendees, users] = results.map(checked);
   if (!event) return response({ error: 'Dieser Termin ist nicht mehr verfügbar.' }, 404);
-  const names = Object.fromEntries(checked(users).map(user => [user.id, user.name]));
+  const names = Object.fromEntries(users.map(user => [user.id, user.name]));
   const [content, leagueParticipation] = await Promise.all([
     dayContent(client, auth, 'event_id', id),
     readLeagueParticipation(client, auth, event),
@@ -251,7 +255,12 @@ export async function GET(request, { params }) {
     if (!auth.privacy_accepted_at) return response({ error: 'Bitte bestätige zuerst den Datenschutzhinweis.' }, 403);
     const query = request.nextUrl.searchParams;
     if (action === 'event-team-options') {
-      return response(checked(await client.from('teams').select('id,name').order('name').order('id')));
+      let teams = client.from('teams').select('id,name');
+      if (auth.role !== 'super_admin' && auth.role !== 'co_admin') {
+        if (!uuid(auth.member_id)) return response([]);
+        teams = teams.or('captain_id.eq.' + auth.member_id + ',deputy_captain_id.eq.' + auth.member_id);
+      }
+      return response(checked(await teams.order('name').order('id')));
     }
     if (action === 'teams') {
       if (auth.role !== 'super_admin') {
@@ -265,6 +274,7 @@ export async function GET(request, { params }) {
       return response(checked(await client.from('members').select('id,name,email,phone,role,status').order('name')));
     }
     if (action === 'categories') return response(checked(await client.from('categories').select('*').order('name')));
+    if (action === 'upcoming-events') return response(await listEvents(client, new Date().toISOString()));
     if (action === 'events') return await readEvents(client, query.get('start'), query.get('end'));
     if (action === 'detail' && uuid(query.get('id'))) return await eventDetail(client, auth, query.get('id'));
     if (action === 'day' && day(query.get('date'))) return response(await dayContent(client, auth, 'calendar_date', query.get('date')));
