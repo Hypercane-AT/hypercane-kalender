@@ -10,6 +10,22 @@ const modes = ['Tag', 'Woche', 'Monat', 'Jahr'];
 const rsvp = { going: 'Ich komme', maybe: 'Vielleicht', declined: 'Komme nicht' };
 const initialSettings = { club_name: 'Hypercane Kalender' };
 
+function withSessionLock(task) {
+  return navigator.locks?.request('hypercane-session', task) ?? task();
+}
+
+async function renewSession() {
+  return withSessionLock(async () => {
+    try {
+      // Another tab may already have renewed the shared cookies.
+      await api('account', null, null, false);
+    } catch (problem) {
+      if (problem.status !== 401) throw problem;
+      await api('refresh', {}, null, false);
+    }
+  });
+}
+
 async function api(action, data, query, retry = true) {
   const request = await fetch('/api/' + action + (query ? '?' + new URLSearchParams(query) : ''), {
     ...(data instanceof FormData ? { method: 'POST', body: data } :
@@ -17,7 +33,7 @@ async function api(action, data, query, retry = true) {
     cache: 'no-store',
   });
   if (request.status === 401 && retry) {
-    refreshing ||= api('refresh', {}, null, false).finally(() => { refreshing = null; });
+    refreshing ||= renewSession().finally(() => { refreshing = null; });
     await refreshing;
     return api(action, data, query, false);
   }
@@ -844,6 +860,7 @@ export function ClubApp() {
   const [form, setForm] = useState(null);
   const [daily, setDaily] = useState(null);
   const [revision, setRevision] = useState(0);
+  const [accountError, setAccountError] = useState(false);
   const mainRef = useRef(null);
   const detailRequest = useRef(0);
   const previousEventRange = useRef(null);
@@ -857,23 +874,50 @@ export function ClubApp() {
     setError(problem.message);
   }
 
+  async function checkInitialAccount() {
+    setAccountError(false);
+    try {
+      await updateAccount();
+    } catch (problem) {
+      if (problem.status === 401) setAccount(null);
+      else setAccountError(true);
+    }
+  }
+
   useEffect(() => {
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
     api('settings').then(setSettings).catch(handleError);
-    updateAccount().catch(problem => {
-      if (problem.status !== 401) handleError(problem);
-      setAccount(null);
-    });
+    checkInitialAccount();
   }, []);
 
   useEffect(() => {
-    function recheck() {
-      if (!account || document.visibilityState !== 'visible') return;
-      updateAccount().catch(handleError);
+    let current = true;
+    async function recheck() {
+      if (document.visibilityState !== 'visible') return;
+      if (account === undefined && accountError) {
+        await checkInitialAccount();
+      } else if (account) {
+        try {
+          const latest = await api('account');
+          if (!current) return;
+          setAccount(latest);
+          if (latest.privacy_accepted_at) {
+            const updatedTeams = await api('event-team-options');
+            if (current) setTeams(updatedTeams);
+          }
+        } catch (problem) {
+          if (current) handleError(problem);
+        }
+      }
     }
     document.addEventListener('visibilitychange', recheck);
-    return () => document.removeEventListener('visibilitychange', recheck);
-  }, [account]);
+    window.addEventListener('online', recheck);
+    return () => {
+      current = false;
+      document.removeEventListener('visibilitychange', recheck);
+      window.removeEventListener('online', recheck);
+    };
+  }, [account?.member_id, accountError, account === undefined]);
 
   const member = account?.member_id;
   const privacy = account?.privacy_accepted_at;
@@ -939,7 +983,11 @@ export function ClubApp() {
     if (pending) return;
     setPending(true);
     setError('');
-    try { await api(action, data); if (then) await then(); }
+    try {
+      if (action === 'logout') await withSessionLock(() => api(action, data, null, false));
+      else await api(action, data);
+      if (then) await then();
+    }
     catch (problem) { handleError(problem); }
     finally { setPending(false); }
   }
@@ -960,7 +1008,10 @@ export function ClubApp() {
       })}>Abmelden</button>}</div></header>
     <main id="main" ref={mainRef} tabIndex={-1}>
       {error && <p className="error" role="alert">{error}</p>}
-      {account === undefined ? <p role="status">Vereinskalender wird geladen …</p> :
+      {account === undefined ? (accountError ? <section className="panel">
+        <p role="alert">Die Anmeldung konnte gerade nicht geprüft werden.</p>
+        <button type="button" onClick={checkInitialAccount}>Erneut versuchen</button>
+      </section> : <p role="status">Vereinskalender wird geladen …</p>) :
         account === null ? <Login settings={settings} onLogin={async () => { setError(''); await updateAccount(); }} /> :
         !privacy ? <section className="panel"><h1>Datenschutzhinweis</h1><PrivacyText settings={settings} />
           <button className="primary" disabled={pending || !settings.privacy_notice}
