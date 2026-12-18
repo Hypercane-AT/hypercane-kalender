@@ -93,8 +93,24 @@ async function refresh(request) {
   const refresh_token = request.cookies.get(cookieNames.refresh)?.value;
   if (!refresh_token) return refused();
   const { data, error } = await userClient().auth.refreshSession({ refresh_token });
-  if (error || !data.session) return refused();
-  if (!await profile(userClient(data.session.access_token))) return refused();
+  if (error) {
+    const ended = ['refresh_token_not_found', 'refresh_token_already_used', 'session_not_found',
+      'session_expired', 'user_not_found', 'user_banned'].includes(error.code);
+    if (ended || (error.status === 403 && error.message === 'Dieser Vereinszugang ist nicht verfügbar.')) {
+      return expire(expire(refused(), cookieNames.access), cookieNames.refresh);
+    }
+    return fail();
+  }
+  if (!data.session) return fail();
+  try {
+    if (!await profile(userClient(data.session.access_token))) {
+      return expire(expire(refused(), cookieNames.access), cookieNames.refresh);
+    }
+  } catch {
+    // Supabase has already rotated the refresh token. Keep the new credentials
+    // so a temporary failure during the membership check remains recoverable.
+    return saveSession(fail(), data.session);
+  }
   return saveSession(neutral(), data.session);
 }
 
